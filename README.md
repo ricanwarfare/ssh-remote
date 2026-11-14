@@ -231,7 +231,10 @@ partially restored archive cannot be silently replaced. `--days` accepts 1-9999.
 Without `--apply` nothing is written; the run only reports candidates and byte
 counts, so a first look at a new host is always read-only. `--remote` ships the same
 logic to each selected host through the normal audited command path, so the prune
-itself appears in both logs; `--local` is the default.
+itself appears in both logs; `--local` is the default. With `--remote`, SSH's own
+failure status (255: unreachable or unauthenticated) is a warning that continues
+the run — an asleep laptop is not a retention failure — while any other non-zero
+host status fails it.
 
 ## Development
 

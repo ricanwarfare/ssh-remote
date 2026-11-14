@@ -40,11 +40,14 @@ while [[ "${1:-}" == -o || "${1:-}" == -F ]]; do shift 2; done
 shift # destination
 export HOME="$TEST_REMOTE"
 cd "$HOME" || exit
+# Real SSH always drains stdin, then forwards it to the remote command. Draining
+# unconditionally reproduces loops that feed on a pipe SSH would otherwise eat.
+input=$(cat)
 if [[ "${TEST_TRUNCATE_UPLOAD:-}" == 1 && "$*" == *'Incomplete upload'* ]]; then
-  head -c 4 | bash -c "$*"
+  printf '%s' "$input" | head -c 4 | bash -c "$*"
   exit $?
 fi
-exec bash -c "$*"
+printf '%s' "$input" | exec bash -c "$*"
 ''')
         self.executable('scp', '''#!/usr/bin/env bash
 printf 'scp\\n' >> "$TEST_CALLS"
@@ -454,6 +457,34 @@ class PruneTests(WrapperHarness):
         self.assertTrue(local_old.exists())
         self.assertIn('compressed=1', result.stdout)
         self.assertIn('ssh', (self.root / 'calls').read_text())
+
+    def test_remote_all_visits_every_host(self):
+        # SSH forwards stdin; an unredirected child would drain the host list.
+        self.audit_log(days_ago(200), remote=True)
+        result = self.run_script('prune', '--apply', '--remote', 'all')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        headers = [line for line in result.stdout.splitlines() if line.startswith('===')]
+        self.assertEqual(headers, ['=== db (::1) ===', '=== web (127.0.0.1) ==='])
+        self.assertEqual((self.root / 'calls').read_text().count('ssh'), 2)
+
+    def test_unreachable_host_warns_but_does_not_fail_the_run(self):
+        self.run_script('prune', '--apply')  # materialize a local audit directory
+        self.executable('ssh', '#!/usr/bin/env bash\nexit 255\n')
+        result = self.run_script('prune', '--apply', '--remote', 'all')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count('unreachable or unauthenticated'), 2)
+
+    def test_remote_command_error_fails_the_run(self):
+        # Any host status other than SSH's 255 must fail the run.
+        self.executable('ssh', '''#!/usr/bin/env bash
+while [[ "${1:-}" == -o || "${1:-}" == -F ]]; do shift 2; done
+shift
+export HOME="$TEST_REMOTE"
+printf '%s' "$(cat)" | bash -c "$*"
+exit 3
+''')
+        result = self.run_script('prune', '--apply', '--remote', 'web')
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
 
     def test_invalid_arguments_are_rejected_without_compressing(self):
         old = self.audit_log(days_ago(200))

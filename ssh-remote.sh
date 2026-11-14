@@ -426,7 +426,17 @@ if [[ "${1:-}" == prune ]]; then
     remote_prune="$(declare -f prune_dir)"$'\n'"prune_dir \"\$HOME/.ssh-audit\" $cutoff_number $PRUNE_APPLY"
     while IFS= read -r host; do
       printf '=== %s (%s) ===\n' "$host" "${HOST_IP[$host]}"
-      bash "${BASH_SOURCE[0]}" "$host" "$remote_prune" || status=$?
+      host_status=0
+      # stdin from /dev/null: SSH forwards stdin, and would otherwise drain the
+      # host list feeding this loop and silently stop after the first host.
+      bash "${BASH_SOURCE[0]}" "$host" "$remote_prune" </dev/null || host_status=$?
+      # 255 is SSH's own connection/auth failure. An asleep laptop is a warning,
+      # not a retention failure; an actual remote error still fails the run.
+      if [[ $host_status -eq 255 ]]; then
+        printf 'warning: %s unreachable or unauthenticated (ssh exit 255), skipped\n' "$host" >&2
+      elif [[ $host_status -ne 0 ]]; then
+        status=$host_status
+      fi
     done < <(select_hosts "$PRUNE_REMOTE")
     exit "$status"
   fi
