@@ -10,6 +10,7 @@ Usage: ssh-remote.sh [--jobs N] [--audit-format text|json] <alias|all|@group> "<
        ssh-remote.sh hosts
        ssh-remote.sh groups
        ssh-remote.sh doctor [alias|all|@group]
+       ssh-remote.sh prune [--days N] [--apply] [--remote <alias|all|@group>]
        ssh-remote.sh scp <local> <alias>:<remote> (or reverse)
        ssh-remote.sh --help
 
@@ -17,6 +18,8 @@ Options precede the subcommand. Parallel commands have no stdin; sequential
 commands share stdin. JSON selects JSON Lines audit files, not command output.
 Connection settings: SSH_CONNECT_TIMEOUT (10), SSH_KEEPALIVE_INTERVAL (15),
 SSH_KEEPALIVE_COUNT (3), SSH_REMOTE_SSH_CONFIG (optional OpenSSH config).
+Prune compresses audit logs older than --days (90) and never deletes an archive;
+without --apply it only reports. --remote prunes ~/.ssh-audit on the hosts.
 HELP
 }
 JOBS=1
@@ -57,7 +60,7 @@ line=0
 while read -r alias ip user extra || [[ -n "$alias" ]]; do
   line=$((line + 1))
   [[ -z "$alias" || "$alias" == \#* ]] && continue
-  if [[ ! "$alias" =~ ^[a-z0-9_-]+$ || "$alias" == all || "$alias" == hosts || "$alias" == scp || "$alias" == groups || "$alias" == doctor ||
+  if [[ ! "$alias" =~ ^[a-z0-9_-]+$ || "$alias" == all || "$alias" == hosts || "$alias" == scp || "$alias" == groups || "$alias" == doctor || "$alias" == prune ||
         ! "$ip" =~ ^[a-zA-Z0-9:][a-zA-Z0-9.:%_-]*$ ||
         ! "$user" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*\$?$ || -n "$extra" ]]; then
     printf 'Error: Invalid host entry at %s:%s (expected alias host user)\n' "$CONF_FILE" "$line" >&2
@@ -283,7 +286,7 @@ fi
 if [[ ${1:-} == doctor ]]; then
   [[ $# -le 2 ]] || { usage >&2; exit 1; }
   status=0
-  for dependency in bash ssh scp base64 date mktemp chmod touch mv wc sort tr cat grep rm; do
+  for dependency in bash ssh scp base64 gzip date mktemp chmod touch mv wc sort tr cat grep rm; do
     if ! command -v "$dependency" >/dev/null; then printf 'MISSING %s\n' "$dependency"; status=1; fi
   done
   [[ $status -eq 0 ]] || exit "$status"
@@ -300,7 +303,7 @@ if [[ ${1:-} == doctor ]]; then
     # shellcheck disable=SC2016
     diagnostic='set -euo pipefail
 (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))
-for dependency in base64 date mktemp chmod touch mv wc; do command -v "$dependency" >/dev/null; done
+for dependency in base64 gzip date mktemp chmod touch mv wc; do command -v "$dependency" >/dev/null; done
 [[ $(printf dGVzdA== | base64 -d) == test ]]
 [[ $(mv --help) == *--no-target-directory* ]]
 umask 077
@@ -321,6 +324,128 @@ if [[ "${1:-}" == hosts && $# -eq 1 ]]; then
     printf '%-20s %-18s %-15s\n' "$alias" "${HOST_IP[$alias]}" "${USER_MAP[$alias]}"
   done | sort
   exit 0
+fi
+
+if [[ "${1:-}" == prune ]]; then
+  PRUNE_DAYS=90
+  PRUNE_APPLY=0
+  PRUNE_REMOTE=''
+  shift
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --days|--remote)
+        [[ $# -ge 2 ]] || { printf 'Error: %s requires a value\n' "$1" >&2; exit 1; }
+        if [[ $1 == --days ]]; then PRUNE_DAYS=$2; else PRUNE_REMOTE=$2; fi
+        shift 2 ;;
+      --apply) PRUNE_APPLY=1; shift ;;
+      --local) PRUNE_REMOTE=''; shift ;;
+      --help|-h) usage; exit 0 ;;
+      *) printf 'Error: Unknown prune option: %s\n' "$1" >&2; exit 1 ;;
+    esac
+  done
+  [[ $PRUNE_DAYS =~ ^[1-9][0-9]{0,3}$ ]] || { echo 'Error: --days must be 1-9999' >&2; exit 1; }
+  # Compare dates as integers: locale-independent, and ISO names keep the order.
+  cutoff=$(date -d "$PRUNE_DAYS days ago" +%F) || exit 1
+  [[ $cutoff =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo 'Error: Could not compute cutoff date' >&2; exit 1; }
+  cutoff_number=${cutoff//-/}
+  printf 'prune: cutoff %s (days=%s mode=%s scope=%s)\n' "$cutoff" "$PRUNE_DAYS" \
+    "$([[ $PRUNE_APPLY -eq 1 ]] && printf apply || printf dry-run)" \
+    "$([[ -n $PRUNE_REMOTE ]] && printf remote || printf local)"
+  if [[ -n $PRUNE_REMOTE ]]; then
+    select_hosts "$PRUNE_REMOTE" >/dev/null || exit 1
+  fi
+  # Compress closed audit logs in place. An archive is created and verified
+  # before its source is removed, so a failed compression never loses a record.
+  # Never deletes archives. Kept self-contained: shipped to hosts with declare -f.
+  prune_dir() {
+    local dir=$1 cutoff_num=$2 apply=$3
+    local file base stamp today size newsize new temporary
+    local count=0 skipped=0 failed=0 before=0 after=0
+    today=$(date +%F) || return 1
+    today=${today//-/}
+    [[ $today =~ ^[0-9]{8}$ ]] || { echo 'Error: Unexpected remote date format' >&2; return 1; }
+    for file in "$dir"/*.log "$dir"/*.jsonl; do
+      [[ -e $file || -L $file ]] || continue
+      if [[ -L $file ]]; then
+        printf 'skip symlink: %s\n' "$file"
+        skipped=$((skipped + 1))
+        continue
+      fi
+      [[ -f $file && -r $file ]] || continue
+      base=${file##*/}
+      stamp=${base%.*}
+      [[ $stamp =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
+      stamp=${stamp//-/}
+      [[ $stamp -lt $cutoff_num ]] || continue
+      # The day file still being appended to always survives, even if a host
+      # clock disagrees with the machine that computed the cutoff.
+      [[ $stamp -ne $today ]] || continue
+      new=$file.gz
+      if [[ -e $new || -L $new ]]; then
+        printf 'skip existing archive: %s\n' "$new"
+        skipped=$((skipped + 1))
+        continue
+      fi
+      size=$(wc -c < "$file") || { failed=$((failed + 1)); continue; }
+      if [[ $apply -ne 1 ]]; then
+        printf 'would compress %s (%s bytes)\n' "$file" "$size"
+        count=$((count + 1))
+        before=$((before + size))
+        continue
+      fi
+      temporary=$(mktemp -- "${file}.prune.XXXXXX") || { failed=$((failed + 1)); continue; }
+      if ! gzip -9 -c -- "$file" > "$temporary" || ! gzip -t -- "$temporary"; then
+        printf 'error: archive failed verification: %s\n' "$file" >&2
+        rm -f -- "$temporary"
+        failed=$((failed + 1))
+        continue
+      fi
+      if ! chmod 600 -- "$temporary" || ! mv -fT -- "$temporary" "$new"; then
+        rm -f -- "$temporary"
+        failed=$((failed + 1))
+        continue
+      fi
+      rm -f -- "$file"
+      newsize=$(wc -c < "$new") || newsize=0
+      printf 'compressed %s -> %s (%s -> %s bytes)\n' "$file" "$new" "$size" "$newsize"
+      count=$((count + 1))
+      before=$((before + size))
+      after=$((after + newsize))
+    done
+    if [[ $apply -eq 1 ]]; then
+      printf 'summary %s: compressed=%s before=%sB after=%sB skipped=%s failed=%s\n' \
+        "$dir" "$count" "$before" "$after" "$skipped" "$failed"
+    else
+      printf 'summary %s (dry run): candidates=%s bytes=%sB skipped=%s failed=%s\n' \
+        "$dir" "$count" "$before" "$skipped" "$failed"
+    fi
+    [[ $failed -eq 0 ]]
+  }
+  status=0
+  if [[ -n $PRUNE_REMOTE ]]; then
+    remote_prune="$(declare -f prune_dir)"$'\n'"prune_dir \"\$HOME/.ssh-audit\" $cutoff_number $PRUNE_APPLY"
+    while IFS= read -r host; do
+      printf '=== %s (%s) ===\n' "$host" "${HOST_IP[$host]}"
+      bash "${BASH_SOURCE[0]}" "$host" "$remote_prune" || status=$?
+    done < <(select_hosts "$PRUNE_REMOTE")
+    exit "$status"
+  fi
+  if [[ ! -d $LOCAL_LOG_DIR ]]; then
+    printf 'No local audit directory at %s\n' "$LOCAL_LOG_DIR"
+    exit 0
+  fi
+  found=0
+  for directory in "$LOCAL_LOG_DIR"/*/; do
+    [[ -d $directory ]] || continue
+    if [[ -L ${directory%/} ]]; then
+      printf 'skip symlink: %s\n' "$directory"
+      continue
+    fi
+    found=1
+    prune_dir "${directory%/}" "$cutoff_number" "$PRUNE_APPLY" || status=1
+  done
+  [[ $found -eq 1 ]] || printf 'No host directories under %s\n' "$LOCAL_LOG_DIR"
+  exit "$status"
 fi
 
 if [[ "${1:-}" == scp ]]; then
@@ -409,7 +534,7 @@ if [[ $JOBS -eq 1 ]]; then
 else
   output_dir=$(mktemp -d)
   # Invoked by the EXIT trap.
-  # shellcheck disable=SC2329
+  # shellcheck disable=SC2329,SC2317
   cleanup_parallel() {
     local pid
     for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done

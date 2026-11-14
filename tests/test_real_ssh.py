@@ -1,4 +1,5 @@
 """Opt-in loopback OpenSSH tests with disposable keys, server, and remote home."""
+import datetime
 import os
 from pathlib import Path
 import pwd
@@ -126,3 +127,20 @@ ForceCommand {self.force}
     def test_missing_sftp_base64_fallback(self):
         self.start_server(sftp=False)
         self.transfer_roundtrip(fallback=True)
+
+    def test_prune_over_actual_ssh(self):
+        audit = self.remote / '.ssh-audit'
+        audit.mkdir(exist_ok=True)
+        old = (datetime.date.today() - datetime.timedelta(days=200)).isoformat()
+        source = audit / f'{old}.log'
+        source.write_text('remote record\n')
+        today = (audit / f'{datetime.date.today().isoformat()}.log')
+        today.write_text('active record\n')
+        result = self.run_script('prune', '--apply', '--remote', 'local')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = audit / f'{old}.log.gz'
+        self.assertTrue(archive.exists())
+        self.assertFalse(source.exists())
+        self.assertTrue(today.exists())
+        self.assertEqual(subprocess.run(['gzip', '-dc', str(archive)], capture_output=True,
+                                        text=True).stdout, 'remote record\n')

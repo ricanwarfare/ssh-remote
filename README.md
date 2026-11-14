@@ -7,9 +7,10 @@ host groups, diagnostics, and bounded parallel commands.
 
 - Bash 4.4+ locally and on remote hosts, with a POSIX-compatible remote login shell.
 - OpenSSH `ssh` and `scp` locally.
-- Unix utilities including `base64` with `-d` support, `date`, `mktemp`, and GNU `mv`
-  with `-T` support locally and remotely. `-T` prevents destination directory races
-  during fallback replacement. Install GNU coreutils where these are unavailable.
+- Unix utilities including `base64` with `-d` support, `gzip`, `date`, `mktemp`, and
+  GNU `mv` with `-T` support locally and remotely. `-T` prevents destination
+  directory races during fallback replacement. Install GNU coreutils where these
+  are unavailable. `gzip` is only needed for `prune`.
 - SSH key authentication and trusted host keys configured beforehand. Connections
   use `BatchMode=yes`; authentication does not prompt.
 
@@ -31,7 +32,7 @@ ipv6     2001:db8::10    deploy
 ```
 
 Blank lines and full-line comments are ignored. Aliases may contain lowercase
-letters, digits, underscores, and hyphens. `all`, `hosts`, `groups`, `doctor`, and
+letters, digits, underscores, and hyphens. `all`, `hosts`, `groups`, `doctor`, `prune`, and
 `scp` are reserved. Duplicate aliases, missing fields, and extra fields are
 rejected with a line number. Use unbracketed IPv6 addresses; the wrapper adds
 brackets for SCP. The private config file is ignored by Git.
@@ -52,6 +53,9 @@ SSH_HOSTS_CONF=/etc/ssh-hosts.conf ./ssh-remote.sh hosts
 ./ssh-remote.sh all "hostname && uptime"
 ./ssh-remote.sh web01 "bash -s" < local-script.sh
 ./ssh-remote.sh --jobs 3 all "hostname && uptime"
+./ssh-remote.sh prune                       # report logs older than 90 days
+./ssh-remote.sh prune --apply               # compress them
+./ssh-remote.sh prune --days 30 --apply --remote @production
 ```
 
 Options precede the target or subcommand. Pass the remote shell command as one
@@ -200,7 +204,34 @@ is not recorded.
 
 These are operational records, not tamper-proof audit trails: the account running
 commands can edit them, and operator labels can be overridden. Commands may
-contain secrets. Old files are not automatically deleted.
+contain secrets.
+
+### Retention
+
+Nothing expires on its own; `prune` bounds the growth explicitly.
+
+```bash
+./ssh-remote.sh prune                                   # dry run, 90 days, local
+./ssh-remote.sh prune --days 30 --apply                 # compress local logs
+./ssh-remote.sh prune --remote all --apply              # ~/.ssh-audit on every host
+```
+
+Files named `YYYY-MM-DD.log` and `YYYY-MM-DD.jsonl` dated before the cutoff are
+compressed in place to `…gz`. The archive is written to a temporary file, verified
+with `gzip -t`, and only then moved into place with the source removed, so a failed
+or interrupted compression never loses a record; a leftover temporary file is named
+`*.prune.*` and is safe to remove. The script never deletes an archive — removing
+those stays a human decision. These logs compress roughly 10:1, and `zgrep` searches
+them in place.
+
+The current day's file is always skipped, even when a host clock disagrees with the
+machine that computed the cutoff, because it is still being appended to. Symlinked
+entries are skipped and reported. An existing `…gz` is never overwritten, so a
+partially restored archive cannot be silently replaced. `--days` accepts 1-9999.
+Without `--apply` nothing is written; the run only reports candidates and byte
+counts, so a first look at a new host is always read-only. `--remote` ships the same
+logic to each selected host through the normal audited command path, so the prune
+itself appears in both logs; `--local` is the default.
 
 ## Development
 

@@ -1,4 +1,5 @@
 """Offline integration tests: fake SSH executes the actual quoted remote command."""
+import datetime
 import os
 import json
 import stat
@@ -12,7 +13,11 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / 'ssh-remote.sh'
 
 
-class SSHRemoteTests(unittest.TestCase):
+def days_ago(days):
+    return (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+
+
+class WrapperHarness(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -61,6 +66,8 @@ exit "${TEST_SCP_STATUS:-1}"
         folder = self.remote / '.ssh-audit' if remote else self.root / 'logs'
         return ''.join(p.read_text() for p in folder.rglob('*.log'))
 
+
+class SSHRemoteTests(WrapperHarness):
     def test_command_stdin_and_exit_code(self):
         result = self.run_script('web', 'bash -s', stdin='echo from-stdin\nexit 17\n')
         self.assertEqual(result.returncode, 17, result.stderr)
@@ -359,6 +366,105 @@ exec sleep 30
         self.assertEqual([r['event'] for r in remote], ['finish'])
         self.assertEqual(local[-1]['exit_status'], 0)
         self.assertEqual(remote[-1]['run_id'], local[-1]['run_id'])
+
+
+class PruneTests(WrapperHarness):
+    def audit_dir(self, remote=False):
+        base = self.remote / '.ssh-audit' if remote else self.root / 'logs' / 'web-127.0.0.1'
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+
+    def audit_log(self, stamp, remote=False, suffix='.log'):
+        path = self.audit_dir(remote) / f'{stamp}{suffix}'
+        path.write_text(f'record {stamp}\n')
+        return path
+
+    def test_dry_run_reports_without_touching_files(self):
+        old = self.audit_log(days_ago(200))
+        recent = self.audit_log(days_ago(10))
+        result = self.run_script('prune')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('mode=dry-run', result.stdout)
+        self.assertIn(f'would compress {old} ({old.stat().st_size} bytes)', result.stdout)
+        self.assertNotIn(str(recent), result.stdout)
+        self.assertTrue(old.exists())
+        self.assertFalse(Path(f'{old}.gz').exists())
+        self.assertEqual(sorted(p.name for p in self.audit_dir().iterdir()),
+                         sorted([old.name, recent.name]))
+
+    def test_apply_compresses_closed_days_and_keeps_the_active_day(self):
+        old = self.audit_log(days_ago(200))
+        old_json = self.audit_log(days_ago(200), suffix='.jsonl')
+        recent = self.audit_log(days_ago(10))
+        today = self.audit_log(days_ago(0))
+        result = self.run_script('prune', '--apply')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for source in (old, old_json):
+            archive = Path(f'{source}.gz')
+            self.assertFalse(source.exists())
+            self.assertTrue(archive.exists())
+            self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+            self.assertEqual(subprocess.run(['gzip', '-dc', str(archive)], capture_output=True,
+                                            text=True).stdout, f'record {source.stem}\n')
+        for kept in (recent, today):
+            self.assertTrue(kept.exists())
+            self.assertFalse(Path(f'{kept}.gz').exists())
+        self.assertIn('compressed=2', result.stdout)
+        self.assertFalse(list(self.audit_dir().glob('*.prune.*')))
+
+    def test_existing_archive_is_left_alone_and_rerun_is_idempotent(self):
+        old = self.audit_log(days_ago(200))
+        self.run_script('prune', '--apply')
+        archive = Path(f'{old}.gz')
+        first = archive.read_bytes()
+        archive.write_bytes(first.replace(b'record', b'edited', 1))
+        edited = archive.read_bytes()
+        again = self.audit_log(days_ago(200))
+        result = self.run_script('prune', '--apply')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(archive.read_bytes(), edited)
+        self.assertTrue(again.exists())
+        self.assertIn('skip existing archive', result.stdout)
+
+    def test_symlinks_and_unrelated_files_are_skipped(self):
+        target = self.root / 'outside.log'
+        target.write_text('do not compress\n')
+        link = self.audit_dir() / f'{days_ago(200)}.log'
+        link.symlink_to(target)
+        notes = self.audit_dir() / 'notes.txt'
+        notes.write_text('keep\n')
+        result = self.run_script('prune', '--apply')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'skip symlink: {link}', result.stdout)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(), 'do not compress\n')
+        self.assertEqual(notes.read_text(), 'keep\n')
+        self.assertFalse(Path(f'{link}.gz').exists())
+
+    def test_remote_scope_prunes_the_remote_audit_directory_only(self):
+        remote_old = self.audit_log(days_ago(200), remote=True)
+        remote_today = self.audit_log(days_ago(0), remote=True)
+        local_old = self.audit_log(days_ago(200))
+        result = self.run_script('prune', '--apply', '--remote', 'web')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('scope=remote', result.stdout)
+        self.assertTrue(Path(f'{remote_old}.gz').exists())
+        self.assertFalse(remote_old.exists())
+        self.assertTrue(remote_today.exists())
+        self.assertTrue(local_old.exists())
+        self.assertIn('compressed=1', result.stdout)
+        self.assertIn('ssh', (self.root / 'calls').read_text())
+
+    def test_invalid_arguments_are_rejected_without_compressing(self):
+        old = self.audit_log(days_ago(200))
+        for args in [('--days', '0'), ('--days', 'abc'), ('--days',), ('--remote',),
+                     ('--unknown',), ('--days', '5', 'extra')]:
+            with self.subTest(args=args):
+                result = self.run_script('prune', '--apply', *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Error:', result.stderr)
+                self.assertTrue(old.exists())
+                self.assertFalse(Path(f'{old}.gz').exists())
 
 
 if __name__ == '__main__':
