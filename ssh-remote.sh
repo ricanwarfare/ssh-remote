@@ -405,7 +405,11 @@ if [[ "${1:-}" == prune ]]; then
         failed=$((failed + 1))
         continue
       fi
-      rm -f -- "$file"
+      if ! rm -f -- "$file"; then
+        printf 'error: could not remove archived source: %s\n' "$file" >&2
+        failed=$((failed + 1))
+        continue
+      fi
       newsize=$(wc -c < "$new") || newsize=0
       printf 'compressed %s -> %s (%s -> %s bytes)\n' "$file" "$new" "$size" "$newsize"
       count=$((count + 1))
@@ -429,7 +433,7 @@ if [[ "${1:-}" == prune ]]; then
       host_status=0
       # stdin from /dev/null: SSH forwards stdin, and would otherwise drain the
       # host list feeding this loop and silently stop after the first host.
-      bash "${BASH_SOURCE[0]}" "$host" "$remote_prune" </dev/null || host_status=$?
+      bash "${BASH_SOURCE[0]}" --audit-format "$AUDIT_FORMAT" "$host" "$remote_prune" </dev/null || host_status=$?
       # 255 is SSH's own connection/auth failure. An asleep laptop is a warning,
       # not a retention failure; an actual remote error still fails the run.
       if [[ $host_status -eq 255 ]]; then

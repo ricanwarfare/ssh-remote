@@ -415,6 +415,33 @@ class PruneTests(WrapperHarness):
         self.assertIn('compressed=2', result.stdout)
         self.assertFalse(list(self.audit_dir().glob('*.prune.*')))
 
+    def test_source_removal_failure_is_reported_without_losing_records(self):
+        for remote in (False, True):
+            with self.subTest(remote=remote):
+                old = self.audit_log(days_ago(200), remote=remote)
+                other = self.audit_log(days_ago(199), remote=remote)
+                self.executable('rm', '''#!/usr/bin/env bash
+for argument in "$@"; do
+  if [[ "$argument" == "$TEST_REMOVE_FAILURE" ]]; then exit 1; fi
+done
+exec /bin/rm "$@"
+''')
+                result = self.run_script('prune', '--apply',
+                                         *(['--remote', 'web'] if remote else []),
+                                         TEST_REMOVE_FAILURE=str(old))
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('compressed=1', result.stdout)
+                self.assertIn('failed=1', result.stdout)
+                self.assertIn(f'error: could not remove archived source: {old}', result.stderr)
+                self.assertNotIn(f'compressed {old} ->', result.stdout)
+                self.assertTrue(old.exists())
+                self.assertFalse(other.exists())
+                archive = Path(f'{old}.gz')
+                restored = subprocess.run(['gzip', '-dc', str(archive)],
+                                          capture_output=True, text=True, check=True)
+                self.assertEqual(restored.stdout, old.read_text())
+                self.assertFalse(list(self.audit_dir(remote).glob('*.prune.*')))
+
     def test_existing_archive_is_left_alone_and_rerun_is_idempotent(self):
         old = self.audit_log(days_ago(200))
         self.run_script('prune', '--apply')
@@ -457,6 +484,24 @@ class PruneTests(WrapperHarness):
         self.assertTrue(local_old.exists())
         self.assertIn('compressed=1', result.stdout)
         self.assertIn('ssh', (self.root / 'calls').read_text())
+
+    def test_remote_prune_preserves_explicit_audit_format(self):
+        for audit_format, suffix in [('json', '.jsonl'), ('text', '.log')]:
+            with self.subTest(audit_format=audit_format):
+                result = self.run_script('--audit-format', audit_format, 'prune',
+                                         '--remote', 'all', SSH_AUDIT_FORMAT='text')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for folder in (self.root / 'logs', self.remote / '.ssh-audit'):
+                    paths = list(folder.rglob(f'*{suffix}'))
+                    self.assertEqual(len(paths), 2 if folder.name == 'logs' else 1)
+                    if audit_format == 'json':
+                        records = [json.loads(line) for path in paths
+                                   for line in path.read_text().splitlines()]
+                        self.assertEqual([record['event'] for record in records],
+                                         ['start', 'finish', 'start', 'finish'])
+                        self.assertTrue(all(record['exit_status'] == 0
+                                            for record in records if record['event'] == 'finish'))
+                        self.assertFalse(list(folder.rglob('*.log')))
 
     def test_remote_all_visits_every_host(self):
         # SSH forwards stdin; an unredirected child would drain the host list.
