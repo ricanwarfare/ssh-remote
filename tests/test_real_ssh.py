@@ -128,6 +128,34 @@ ForceCommand {self.force}
         self.start_server(sftp=False)
         self.transfer_roundtrip(fallback=True)
 
+    def test_tty_allocates_pseudo_terminal_and_propagates_status(self):
+        result = self.run_script('--tty', 'local',
+                                 'if [ -t 1 ] && [ -t 2 ]; then echo has-tty; else echo no-tty; fi;'
+                                 ' if [ -t 0 ]; then echo stdin-tty; fi; exit 17')
+        self.assertEqual(result.returncode, 17, result.stderr)
+        # text=True applies universal newlines, so the CRLF is checked separately.
+        self.assertIn('has-tty\n', result.stdout, repr(result.stdout))
+        self.assertNotIn('stdin-tty', result.stdout, 'tty runs must not expose stdin as a terminal')
+        logs = ''.join(p.read_text() for p in (self.remote / '.ssh-audit').glob('*.log'))
+        self.assertIn('FAILED (exit 17)', logs)
+
+    def test_tty_rewrites_newlines_to_crlf(self):
+        raw = subprocess.run(['bash', str(SCRIPT), '--tty', 'local', 'printf "a\nb\n"'],
+                             capture_output=True, cwd=self.root, env=self.env, timeout=20)
+        self.assertEqual(raw.returncode, 0, raw.stderr)
+        self.assertIn(b'a\r\nb\r\n', raw.stdout, raw.stdout)
+
+    def test_no_pseudo_terminal_without_tty_flag(self):
+        result = self.run_script('local', 'if [ -t 1 ]; then echo has-tty; else echo no-tty; fi')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'no-tty\n')
+
+    def test_tty_does_not_hang_on_piped_stdin(self):
+        # A pty has no EOF; this hangs if tty runs ever forward a closed pipe again.
+        result = self.run_script('--tty', 'local', 'printf "%s|" "$PAGER"; cat', stdin='unused\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.replace('\r', ''), 'cat|')
+
     def test_prune_over_actual_ssh(self):
         audit = self.remote / '.ssh-audit'
         audit.mkdir(exist_ok=True)

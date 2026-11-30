@@ -6,7 +6,7 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-Usage: ssh-remote.sh [--jobs N] [--audit-format text|json] <alias|all|@group> "<command>"
+Usage: ssh-remote.sh [--tty] [--jobs N] [--audit-format text|json] <alias|all|@group> "<command>"
        ssh-remote.sh hosts
        ssh-remote.sh groups
        ssh-remote.sh doctor [alias|all|@group]
@@ -16,6 +16,14 @@ Usage: ssh-remote.sh [--jobs N] [--audit-format text|json] <alias|all|@group> "<
 
 Options precede the subcommand. Parallel commands have no stdin; sequential
 commands share stdin. JSON selects JSON Lines audit files, not command output.
+--tty allocates a remote pseudo-terminal for a single host (forces ssh -tt, so
+it works without a local tty). Consequences: output gains CRLF line endings and
+stderr is merged into stdout. stdin is /dev/null so a command can never block on
+input — [ -t 1 ] and [ -t 2 ] are true, [ -t 0 ] is false; pass data as files or
+base64 instead of on stdin. Pagers are set to cat because a pager on an
+allocated terminal blocks on keystrokes that never arrive. TERM follows the
+local value unless it is dumb/unset, then xterm-256color; override with
+SSH_TTY_TERM.
 Connection settings: SSH_CONNECT_TIMEOUT (10), SSH_KEEPALIVE_INTERVAL (15),
 SSH_KEEPALIVE_COUNT (3), SSH_REMOTE_SSH_CONFIG (optional OpenSSH config).
 Prune compresses audit logs older than --days (90) and never deletes an archive;
@@ -23,10 +31,12 @@ without --apply it only reports. --remote prunes ~/.ssh-audit on the hosts.
 HELP
 }
 JOBS=1
+TTY_MODE=0
 AUDIT_FORMAT=${SSH_AUDIT_FORMAT:-text}
 while [[ ${1:-} == --* ]]; do
   case "$1" in
     --help) usage; exit 0 ;;
+    --tty) TTY_MODE=1; shift ;;
     --jobs|--audit-format)
       [[ $# -ge 2 ]] || { usage >&2; exit 1; }
       if [[ $1 == --jobs ]]; then JOBS=$2; else AUDIT_FORMAT=$2; fi
@@ -44,9 +54,26 @@ KEEPALIVE_COUNT=${SSH_KEEPALIVE_COUNT:-3}
 for value in "$CONNECT_TIMEOUT" "$KEEPALIVE_INTERVAL" "$KEEPALIVE_COUNT"; do
   [[ $value =~ ^[1-9][0-9]{0,5}$ ]] || { echo 'Error: connection settings must be positive integers' >&2; exit 1; }
 done
-SSH_OPTIONS=(-o BatchMode=yes -o "ConnectTimeout=$CONNECT_TIMEOUT"
+# A pseudo-terminal is meaningful only for one command that keeps its own stream:
+# parallel runs replay captured output with stdin on /dev/null, and the scp, prune,
+# doctor, hosts and groups subcommands never execute a remote command at all.
+require_not_tty() {
+  (( TTY_MODE )) || return 0
+  printf 'Error: --tty cannot be combined with %s\n' "$1" >&2
+  exit 1
+}
+SSH_OPTIONS=()
+(( TTY_MODE )) && SSH_OPTIONS+=(-tt)
+SSH_OPTIONS+=(-o BatchMode=yes -o "ConnectTimeout=$CONNECT_TIMEOUT"
   -o "ServerAliveInterval=$KEEPALIVE_INTERVAL" -o "ServerAliveCountMax=$KEEPALIVE_COUNT")
 if [[ -n ${SSH_REMOTE_SSH_CONFIG:-} ]]; then SSH_OPTIONS+=(-F "$SSH_REMOTE_SSH_CONFIG"); fi
+# ssh forwards the local TERM for the allocated terminal; an inherited dumb
+# value makes curses tools refuse to start, so replace it unless asked not to.
+SSH_ENV=()
+if (( TTY_MODE )); then
+  case ${TERM:-} in ''|dumb|unknown) default_term=xterm-256color ;; *) default_term=$TERM ;; esac
+  SSH_ENV+=("TERM=${SSH_TTY_TERM:-$default_term}")
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF_FILE="${SSH_HOSTS_CONF:-$SCRIPT_DIR/ssh-hosts.conf}"
@@ -189,11 +216,25 @@ host=$6
 event=$7
 status=$8
 started=$9
+tty=${10:-0}
 if [[ $mode == execute ]]; then started=$(date +%s); fi
+if [[ $mode == execute && $tty == 1 ]]; then
+  # A pager would block the allocated terminal waiting for a keystroke that the
+  # caller cannot send, so keep pageable output on stdout instead.
+  PAGER=cat SYSTEMD_PAGER=cat GIT_PAGER=cat MANPAGER=cat
+  export PAGER SYSTEMD_PAGER GIT_PAGER MANPAGER
+fi
 audit_write "$HOME/.ssh-audit" "$decoded" "$event" "$status" "$started" "$host"
 if [[ $mode == execute ]]; then
   status=0
-  bash -c "$decoded" || status=$?
+  if [[ $tty == 1 ]]; then
+    # A pseudo-terminal never delivers end-of-file, so a command that reads stdin
+    # would block forever waiting for a keystroke no caller can send. Keep the
+    # terminal on stdout/stderr and hand the command /dev/null on stdin.
+    bash -c "$decoded" </dev/null || status=$?
+  else
+    bash -c "$decoded" || status=$?
+  fi
   action=$decoded
   if [[ $status -ne 0 ]]; then action="FAILED (exit $status): $action"; fi
   audit_write "$HOME/.ssh-audit" "$action" finish "$status" "$started" "$host" || echo 'Warning: Could not write remote command result' >&2
@@ -202,10 +243,19 @@ fi
 REMOTE
 )"
 remote_audit() {
-  local host=$1 action=$2 mode=$3 event=${4:-start} status=${5:-null} started=${6:-$SECONDS_STARTED} encoded connection
+  local host=$1 action=$2 mode=$3 event=${4:-start} status=${5:-null} started=${6:-$SECONDS_STARTED}
+  local encoded destination payload connection
   encoded=$(printf '%s' "$action" | base64 | tr -d '\n') || return
-  ssh "${SSH_OPTIONS[@]}" "${USER_MAP[$host]}@${HOST_IP[$host]}" \
-    "bash -c $(sq "$REMOTE_WRAPPER") -- $(sq "$encoded") $(sq "$AUDIT_USER") $(sq "$mode") $(sq "$RUN_ID") $(sq "$AUDIT_FORMAT") $(sq "$host") $(sq "$event") $(sq "$status") $(sq "$started")" <&0 &
+  destination="${USER_MAP[$host]}@${HOST_IP[$host]}"
+  payload="bash -c $(sq "$REMOTE_WRAPPER") -- $(sq "$encoded") $(sq "$AUDIT_USER") $(sq "$mode") $(sq "$RUN_ID") $(sq "$AUDIT_FORMAT") $(sq "$host") $(sq "$event") $(sq "$status") $(sq "$started") $(sq "$TTY_MODE")"
+  # A pseudo-terminal has no end-of-file: forwarding a closed pipe into one leaves
+  # the remote command blocked on input that can never arrive, so tty runs read
+  # from /dev/null and take piped or binary data as files instead.
+  if (( TTY_MODE )); then
+    env "${SSH_ENV[@]}" ssh "${SSH_OPTIONS[@]}" "$destination" "$payload" </dev/null &
+  else
+    env "${SSH_ENV[@]}" ssh "${SSH_OPTIONS[@]}" "$destination" "$payload" <&0 &
+  fi
   connection=$!
   trap 'kill "$connection" 2>/dev/null || true; wait "$connection" 2>/dev/null || true' EXIT
   trap 'exit 130' INT
@@ -280,13 +330,15 @@ base64_download() (
 )
 
 if [[ ${1:-} == groups && $# -eq 1 ]]; then
+  require_not_tty groups
   for group in "${!GROUP_MAP[@]}"; do printf '%s %s\n' "$group" "${GROUP_MAP[$group]}"; done | sort
   exit 0
 fi
 if [[ ${1:-} == doctor ]]; then
+  require_not_tty doctor
   [[ $# -le 2 ]] || { usage >&2; exit 1; }
   status=0
-  for dependency in bash ssh scp base64 gzip date mktemp chmod touch mv wc sort tr cat grep rm; do
+  for dependency in bash ssh scp base64 gzip date mktemp chmod touch mv wc sort tr cat grep rm env; do
     if ! command -v "$dependency" >/dev/null; then printf 'MISSING %s\n' "$dependency"; status=1; fi
   done
   [[ $status -eq 0 ]] || exit "$status"
@@ -319,6 +371,7 @@ rm -f -- "$probe"'
 fi
 
 if [[ "${1:-}" == hosts && $# -eq 1 ]]; then
+  require_not_tty hosts
   printf '%-20s %-18s %-15s\n' ALIAS HOST USER
   for alias in "${!HOST_IP[@]}"; do
     printf '%-20s %-18s %-15s\n' "$alias" "${HOST_IP[$alias]}" "${USER_MAP[$alias]}"
@@ -327,6 +380,7 @@ if [[ "${1:-}" == hosts && $# -eq 1 ]]; then
 fi
 
 if [[ "${1:-}" == prune ]]; then
+  require_not_tty prune
   PRUNE_DAYS=90
   PRUNE_APPLY=0
   PRUNE_REMOTE=''
@@ -463,6 +517,7 @@ if [[ "${1:-}" == prune ]]; then
 fi
 
 if [[ "${1:-}" == scp ]]; then
+  require_not_tty scp
   if [[ $# -ne 3 ]]; then
     printf 'Usage: ssh-remote.sh scp <local> <alias>:<remote> (or reverse)\n' >&2
     exit 1
@@ -535,6 +590,7 @@ if [[ $ALIAS != all && $ALIAS != @* ]]; then
   run_command "$ALIAS"
   exit $?
 fi
+require_not_tty 'parallel host selection (all or @group)'
 mapfile -t targets <<< "$selected"
 declare -A results=() pids=()
 ALL_EXIT=0

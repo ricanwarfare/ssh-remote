@@ -34,8 +34,9 @@ class WrapperHarness(unittest.TestCase):
                         TEST_REMOTE=str(self.remote), TEST_CALLS=str(self.root / 'calls'))
         self.executable('ssh', '''#!/usr/bin/env bash
 printf 'ssh\\n' >> "$TEST_CALLS"
-[[ "$1" == -o && "$2" == BatchMode=yes ]] || exit 90
 printf '%s\\n' "$@" > "$TEST_REMOTE/ssh-args"
+[[ "${1:-}" == -tt ]] && shift
+[[ "$1" == -o && "$2" == BatchMode=yes ]] || exit 90
 while [[ "${1:-}" == -o || "${1:-}" == -F ]]; do shift 2; done
 shift # destination
 export HOME="$TEST_REMOTE"
@@ -76,6 +77,33 @@ class SSHRemoteTests(WrapperHarness):
         self.assertEqual(result.returncode, 17, result.stderr)
         self.assertEqual(result.stdout, 'from-stdin\n')
         self.assertIn('FAILED (exit 17)', self.logs())
+
+    def test_tty_flag_reaches_ssh_and_suppresses_pagers(self):
+        result = self.run_script('--tty', 'web',
+                                 'printf "%s|%s|%s\\n" "$PAGER" "$GIT_PAGER" "$TERM"',
+                                 PAGER='sentinel-pager', SSH_TTY_TERM='vt100')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'cat|cat|vt100')
+        self.assertIn('-tt', (self.remote / 'ssh-args').read_text().split())
+
+    def test_tty_defaults_term_away_from_dumb(self):
+        result = self.run_script('--tty', 'web', 'printf "%s" "$TERM"', TERM='dumb')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'xterm-256color')
+
+    def test_without_tty_no_pseudo_terminal_is_requested(self):
+        result = self.run_script('web', 'printf "%s|%s" "$PAGER" "$TERM"', PAGER='sentinel-pager')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('-tt', (self.remote / 'ssh-args').read_text().split())
+        # Pager and TERM are left exactly as inherited: tty mode must be opt-in only.
+        self.assertEqual(result.stdout.split('|')[0], 'sentinel-pager')
+
+    def test_tty_rejected_where_it_cannot_apply(self):
+        for args in (('--tty', 'all', 'true'), ('--tty', 'doctor'), ('--tty', 'hosts'),
+                     ('--tty', 'prune'), ('--tty', 'scp', 'local.conf', 'web:/tmp/x')):
+            result = self.run_script(*args)
+            self.assertNotEqual(result.returncode, 0, args)
+            self.assertIn('--tty cannot be combined with', result.stderr, args)
 
     def test_audit_user_is_literal_and_logs_are_single_line(self):
         user = "someone'; touch INJECTED; #\nforged\rentry"

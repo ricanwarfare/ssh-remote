@@ -53,6 +53,7 @@ SSH_HOSTS_CONF=/etc/ssh-hosts.conf ./ssh-remote.sh hosts
 ./ssh-remote.sh all "hostname && uptime"
 ./ssh-remote.sh web01 "bash -s" < local-script.sh
 ./ssh-remote.sh --jobs 3 all "hostname && uptime"
+./ssh-remote.sh --tty web01 "systemctl status nginx"   # command sees a terminal
 ./ssh-remote.sh prune                       # report logs older than 90 days
 ./ssh-remote.sh prune --apply               # compress them
 ./ssh-remote.sh prune --days 30 --apply --remote @production
@@ -74,6 +75,42 @@ as stdin. Output storage grows with command output. Interrupting a parallel run
 cleans up its buffers and terminates active local SSH connections; disconnecting
 SSH does not guarantee that a remote process has stopped. Completed hosts retain
 their audit results; interrupted commands may have only a start record.
+
+## Interactive terminal
+
+By default commands run without a pseudo-terminal, which is right for scripts and
+for anything whose output you intend to parse. Some programs refuse to run, or
+switch to a different mode, unless they see a terminal — `--tty` allocates one for
+a single host:
+
+```bash
+./ssh-remote.sh --tty web01 "systemctl status nginx"
+./ssh-remote.sh --tty web01 "top -bn1 | head -15"
+```
+
+It forces `ssh -tt`, so it works from a caller whose own stdin is a pipe. Four
+consequences are deliberate, and each exists to stop a hang:
+
+- **stdin is `/dev/null`.** A terminal has no end-of-file, so a command reading
+  stdin would block forever waiting for a keystroke that cannot arrive.
+  `[ -t 1 ]` and `[ -t 2 ]` are true, `[ -t 0 ]` is false. Send data as a file or
+  base64 instead of on stdin.
+- **Pagers are set to `cat`** (`PAGER`, `SYSTEMD_PAGER`, `GIT_PAGER`, `MANPAGER`),
+  for the same reason: a pager on an allocated terminal waits for input.
+- **stderr merges into stdout,** as it does on any terminal.
+- **Newlines come back as CRLF.** Strip `\r` before parsing.
+
+`TERM` follows the local value unless it is unset or `dumb`, in which case it
+becomes `xterm-256color`; override with `SSH_TTY_TERM`. The window size is the
+server default because the caller has no terminal to report one.
+
+`--tty` is rejected for `all`, `@group`, `scp`, `prune`, `doctor`, `hosts` and
+`groups`: parallel runs replay buffered output with stdin on `/dev/null`, and the
+other subcommands never execute a remote command.
+
+A terminal does **not** make `sudo` work. Password-prompting `sudo` fails either
+way from a non-interactive caller; grant `NOPASSWD` for the specific commands
+instead.
 
 ## Host groups
 
@@ -105,6 +142,7 @@ All command, transfer, fallback, audit, and diagnostic SSH connections use:
 | `SSH_KEEPALIVE_INTERVAL` | `15` | SSH server-alive interval in seconds |
 | `SSH_KEEPALIVE_COUNT` | `3` | Missed keepalives before disconnecting |
 | `SSH_REMOTE_SSH_CONFIG` | unset | Optional OpenSSH config passed with `-F` |
+| `SSH_TTY_TERM` | local `TERM`, else `xterm-256color` | `TERM` sent for `--tty` runs |
 
 Timeout and keepalive values must be positive integers. These settings detect
 connection problems; they do not impose a wall-clock limit on a responsive remote
