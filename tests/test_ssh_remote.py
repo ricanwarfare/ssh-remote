@@ -1,5 +1,6 @@
 """Offline integration tests: fake SSH executes the actual quoted remote command."""
 import datetime
+import gzip
 import os
 import json
 import stat
@@ -470,13 +471,32 @@ exec /bin/rm "$@"
                 self.assertEqual(restored.stdout, old.read_text())
                 self.assertFalse(list(self.audit_dir(remote).glob('*.prune.*')))
 
+    def test_rerun_removes_source_left_by_failed_removal(self):
+        old = self.audit_log(days_ago(201))
+        self.executable('rm', '''#!/usr/bin/env bash
+for argument in "$@"; do
+  if [[ "$argument" == "$TEST_REMOVE_FAILURE" ]]; then exit 1; fi
+done
+exec /bin/rm "$@"
+''')
+        first = self.run_script('prune', '--apply', TEST_REMOVE_FAILURE=str(old))
+        self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertTrue(old.exists())
+        self.assertTrue(Path(f'{old}.gz').exists())
+        second = self.run_script('prune', '--apply')
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertFalse(old.exists())
+        self.assertIn('removed duplicate source of verified archive', second.stdout)
+
     def test_existing_archive_is_left_alone_and_rerun_is_idempotent(self):
         old = self.audit_log(days_ago(200))
         self.run_script('prune', '--apply')
         archive = Path(f'{old}.gz')
-        first = archive.read_bytes()
-        archive.write_bytes(first.replace(b'record', b'edited', 1))
-        edited = archive.read_bytes()
+        # A pre-existing archive whose contents do NOT match the source must
+        # never be used as a licence to delete the source, and must not be
+        # overwritten by a rerun.
+        edited = gzip.compress(b'content from an unrelated run\n')
+        archive.write_bytes(edited)
         again = self.audit_log(days_ago(200))
         result = self.run_script('prune', '--apply')
         self.assertEqual(result.returncode, 0, result.stderr)

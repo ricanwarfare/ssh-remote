@@ -435,12 +435,30 @@ if [[ "${1:-}" == prune ]]; then
       # clock disagrees with the machine that computed the cutoff.
       [[ $stamp -ne $today ]] || continue
       new=$file.gz
+      size=$(wc -c < "$file") || { failed=$((failed + 1)); continue; }
       if [[ -e $new || -L $new ]]; then
+        # A previous run archived this file but could not remove the source
+        # (the residual duplicate case). When the archive is intact AND its
+        # decompressed bytes match the source, finish the removal; otherwise
+        # keep both rather than risk deleting an unarchived record.
+        if [[ $apply -eq 1 && -f $new && ! -L $new ]] && gzip -t -- "$new" 2>/dev/null \
+           && gzip -dc -- "$new" | cmp -s - "$file"; then
+          if rm -f -- "$file"; then
+            newsize=$(wc -c < "$new") || newsize=0
+            printf 'removed duplicate source of verified archive: %s\n' "$file"
+            count=$((count + 1))
+            before=$((before + size))
+            after=$((after + newsize))
+            continue
+          fi
+          printf 'error: could not remove archived source: %s\n' "$file" >&2
+          failed=$((failed + 1))
+          continue
+        fi
         printf 'skip existing archive: %s\n' "$new"
         skipped=$((skipped + 1))
         continue
       fi
-      size=$(wc -c < "$file") || { failed=$((failed + 1)); continue; }
       if [[ $apply -ne 1 ]]; then
         printf 'would compress %s (%s bytes)\n' "$file" "$size"
         count=$((count + 1))
