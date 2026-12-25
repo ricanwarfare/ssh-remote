@@ -591,5 +591,90 @@ exit 3
                 self.assertFalse(Path(f'{old}.gz').exists())
 
 
+class CommandRegressionTests(WrapperHarness):
+    def test_interactive_restores_terminal_after_forced_kill(self):
+        import pty
+        import termios
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        before = termios.tcgetattr(slave)
+        self.executable('ssh', '''#!/bin/bash
+trap '' TERM
+stty raw -echo || exit 1
+printf '%s' "$$" > "$TEST_REMOTE/pid"
+exec sleep 30
+''')
+        result = subprocess.run(['bash', str(SCRIPT), '--interactive', '--timeout', '1', 'web', 'true'],
+                                cwd=self.root, env=self.env, stdin=slave, stdout=slave,
+                                stderr=subprocess.PIPE, timeout=12, start_new_session=True)
+        self.assertEqual(result.returncode, 137, result.stderr)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.remote / 'pid').read_text()), 0)
+        self.assertEqual(termios.tcgetattr(slave), before)
+
+    def test_revision_invalid_requests(self):
+        for args in [('web', 'printf', '%s', 'two words'), ('prune', '--remote', ''),
+                     ('prune', '--remote', 'web', '--local'), ('prune', '--local', '--remote', 'web'),
+                     ('prune', '--remote', 'web', '--remote', 'db'), ('--interactive', 'web', 'true'),
+                     ('--interactive', '--tty', 'web', 'true'), ('--timeout', '0', 'web', 'true')]:
+            with self.subTest(args=args):
+                self.assertNotEqual(self.run_script(*args).returncode, 0)
+                self.assertFalse((self.root / 'calls').exists())
+
+    def old_log(self):
+        folder = self.root / 'logs' / 'web-127.0.0.1'
+        folder.mkdir(parents=True)
+        old = folder / f'{days_ago(200)}.log'
+        old.write_text('original')
+        return old
+
+    def test_revision_archive_competing_publication(self):
+        old = self.old_log()
+        archive = Path(str(old) + '.gz')
+        self.executable('gzip', '''#!/bin/bash
+if [[ $1 == -9 ]]; then printf competing > "$OTHER"; fi
+exec /usr/bin/gzip "$@"
+''')
+        result = self.run_script('prune', '--apply', OTHER=str(archive))
+        self.assertEqual(archive.read_bytes(), b'competing')
+        self.assertTrue(old.exists())
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_revision_directory_lock(self):
+        import fcntl
+        old = self.old_log()
+        fd = os.open(old.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            result = self.run_script('prune', '--apply')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(old.exists())
+        finally:
+            os.close(fd)
+
+    def test_revision_json_large(self):
+        command = ': #' + ('a"\\&雪\t' * 3000) + '\n\n'
+        start = time.monotonic()
+        result = self.run_script('--audit-format', 'json', 'web', command)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = [json.loads(line) for p in self.remote.rglob('*.jsonl') for line in p.read_text().splitlines()]
+        self.assertEqual([r['action'] for r in records], [command, command])
+        self.assertLess(time.monotonic() - start, 6)
+
+    def test_revision_rolling(self):
+        if subprocess.call(['bash','-c','((BASH_VERSINFO[0]*100+BASH_VERSINFO[1]>=501))']):
+            self.skipTest('wait -p needs Bash 5.1')
+        self.conf.write_text('a first admin\nb second admin\nc third admin\n')
+        self.executable('ssh', '''#!/bin/bash
+case "${@: -2:1}" in
+  admin@first) for ((i=0;i<100;i++)); do [[ -f $TEST_REMOTE/third ]] && exit 0; sleep .02; done; exit 9 ;;
+  admin@third) touch "$TEST_REMOTE/third" ;;
+esac
+''')
+        result = self.run_script('--jobs', '2', 'all', 'true')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

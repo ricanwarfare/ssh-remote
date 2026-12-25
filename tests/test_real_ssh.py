@@ -172,3 +172,64 @@ ForceCommand {self.force}
         self.assertTrue(today.exists())
         self.assertEqual(subprocess.run(['gzip', '-dc', str(archive)], capture_output=True,
                                         text=True).stdout, 'remote record\n')
+    def test_revision_automation_overrides_ssh_config(self):
+        with self.client_config.open('a') as config:
+            config.write('    RequestTTY force\n')
+        result = self.run_script('local', 'test ! -t 0 && echo stream; echo err >&2')
+        self.assertEqual((result.stdout, result.stderr), ('stream\n', 'err\n'))
+        self.transfer_roundtrip(False)
+
+    def test_revision_deadline(self):
+        result = self.run_script('--timeout', '2', '--tty', 'local', 'echo ready; read -rt 8 x </dev/tty')
+        self.assertIn('ready', result.stdout)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertTrue(any('exit=124' in p.read_text() for p in (self.root / 'audit').rglob('*.log')))
+
+    def test_revision_interactive(self):
+        import fcntl
+        import pty
+        import select
+        import signal
+        import struct
+        import termios
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        before = termios.tcgetattr(slave)
+        command = ('test -t 0 && test -t 1 && test -t 2 || exit 9; echo READY; '
+                   'read -rt 10 value || exit 8; echo reply:$value; stty size; exit 17')
+        for cancel in (False, True):
+            p = subprocess.Popen(['bash', str(SCRIPT), '--interactive', 'local', command],
+                                 stdin=slave, stdout=slave, stderr=slave, env=self.env,
+                                 cwd=self.root, start_new_session=True)
+            try:
+                data = b''
+                end = time.monotonic() + 8
+                while b'READY' not in data and p.poll() is None and time.monotonic() < end:
+                    if select.select([master], [], [], .1)[0]:
+                        data += os.read(master, 4096)
+                self.assertIn(b'READY', data)
+                if cancel:
+                    p.terminate()
+                    self.assertEqual(p.wait(timeout=5), 143)
+                    self.assertEqual(termios.tcgetattr(slave), before)
+                    break
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 34, 102, 0, 0))
+                os.killpg(p.pid, signal.SIGWINCH)
+                time.sleep(.2)
+                os.write(master, b'bluebird\n')
+                self.assertEqual(p.wait(timeout=5), 17)
+                while select.select([master], [], [], .1)[0]:
+                    data += os.read(master, 4096)
+                self.assertIn(b'reply:bluebird', data)
+                self.assertIn(b'34 102', data)
+                for folder in (self.root / 'audit', self.remote / '.ssh-audit'):
+                    log = ''.join(path.read_text() for path in folder.rglob('*.log'))
+                    self.assertIn('interactive', log)
+                    self.assertIn('event=start', log)
+                    self.assertIn('event=finish exit=17', log)
+                    self.assertNotIn('bluebird', log)
+            finally:
+                if p.poll() is None:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()

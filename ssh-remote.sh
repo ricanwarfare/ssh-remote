@@ -6,7 +6,7 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-Usage: ssh-remote.sh [--tty] [--jobs N] [--audit-format text|json] <alias|all|@group> "<command>"
+Usage: ssh-remote.sh [--tty|--interactive] [--timeout SEC] [--jobs N] [--audit-format text|json] <alias|all|@group> "<command>"
        ssh-remote.sh hosts
        ssh-remote.sh groups
        ssh-remote.sh doctor [alias|all|@group]
@@ -18,12 +18,15 @@ Options precede the subcommand. Parallel commands have no stdin; sequential
 commands share stdin. JSON selects JSON Lines audit files, not command output.
 --tty allocates a remote pseudo-terminal for a single host (forces ssh -tt, so
 it works without a local tty). Consequences: output gains CRLF line endings and
-stderr is merged into stdout. stdin is /dev/null so a command can never block on
-input — [ -t 1 ] and [ -t 2 ] are true, [ -t 0 ] is false; pass data as files or
+stderr is merged into stdout. stdin is /dev/null (direct /dev/tty reads can still
+block) — [ -t 1 ] and [ -t 2 ] are true, [ -t 0 ] is false; pass data as files or
 base64 instead of on stdin. Pagers are set to cat because a pager on an
 allocated terminal blocks on keystrokes that never arrive. TERM follows the
 local value unless it is dumb/unset, then xterm-256color; override with
 SSH_TTY_TERM.
+--interactive forwards a local terminal to one explicit command on one host.
+--timeout SEC bounds each local command connection (1-999999 seconds; default
+300 for --tty, 1800 for --interactive, otherwise unlimited). Not for subcommands.
 Connection settings: SSH_CONNECT_TIMEOUT (10), SSH_KEEPALIVE_INTERVAL (15),
 SSH_KEEPALIVE_COUNT (3), SSH_REMOTE_SSH_CONFIG (optional OpenSSH config).
 Prune compresses audit logs older than --days (90) and never deletes an archive;
@@ -32,11 +35,20 @@ HELP
 }
 JOBS=1
 TTY_MODE=0
+TTY_FLAG=
+DEADLINE=
 AUDIT_FORMAT=${SSH_AUDIT_FORMAT:-text}
 while [[ ${1:-} == --* ]]; do
   case "$1" in
     --help) usage; exit 0 ;;
-    --tty) TTY_MODE=1; shift ;;
+    --tty|--interactive)
+      [[ -z $TTY_FLAG ]] || { echo 'Error: Select one terminal mode' >&2; exit 1; }
+      TTY_FLAG=$1
+      if [[ $1 == --tty ]]; then TTY_MODE=1; else TTY_MODE=2; fi
+      shift ;;
+    --timeout)
+      [[ -z $DEADLINE && ${2:-} =~ ^[1-9][0-9]{0,5}$ ]] || { echo 'Error: Specify one timeout (1-999999 seconds)' >&2; exit 1; }
+      DEADLINE=$2; shift 2 ;;
     --jobs|--audit-format)
       [[ $# -ge 2 ]] || { usage >&2; exit 1; }
       if [[ $1 == --jobs ]]; then JOBS=$2; else AUDIT_FORMAT=$2; fi
@@ -59,13 +71,26 @@ done
 # doctor, hosts and groups subcommands never execute a remote command at all.
 require_not_tty() {
   (( TTY_MODE )) || return 0
-  printf 'Error: --tty cannot be combined with %s\n' "$1" >&2
+  printf 'Error: %s cannot be combined with %s\n' "$TTY_FLAG" "$1" >&2
   exit 1
 }
 SSH_OPTIONS=()
-(( TTY_MODE )) && SSH_OPTIONS+=(-tt)
+if [[ -n $DEADLINE ]]; then
+  case ${1:-} in hosts|groups|doctor|prune|scp) echo 'Error: --timeout requires a command' >&2; exit 1 ;; esac
+fi
+if (( TTY_MODE )); then
+  SSH_OPTIONS+=(-tt)
+  if (( TTY_MODE == 2 )); then
+    [[ -t 0 && -t 1 && $JOBS == 1 ]] || { echo 'Error: --interactive requires a local terminal and one job' >&2; exit 1; }
+    DEADLINE=${DEADLINE:-1800}
+  else
+    DEADLINE=${DEADLINE:-300}
+  fi
+fi
 SSH_OPTIONS+=(-o BatchMode=yes -o "ConnectTimeout=$CONNECT_TIMEOUT"
   -o "ServerAliveInterval=$KEEPALIVE_INTERVAL" -o "ServerAliveCountMax=$KEEPALIVE_COUNT")
+# Use -o, not scp -T (which disables filename checks).
+if (( TTY_MODE )); then SSH_OPTIONS+=(-o EscapeChar=none); else SSH_OPTIONS+=(-o RequestTTY=no); fi
 if [[ -n ${SSH_REMOTE_SSH_CONFIG:-} ]]; then SSH_OPTIONS+=(-F "$SSH_REMOTE_SSH_CONFIG"); fi
 # ssh forwards the local TERM for the allocated terminal; an inherited dumb
 # value makes curses tools refuse to start, so replace it unless asked not to.
@@ -150,26 +175,30 @@ log_text() {
 }
 # Pure Bash JSON escaping keeps remote logging independent of Python/jq.
 json_string() {
-  local text=$1 char code i
-  printf '"'
-  for ((i=0; i<${#text}; i++)); do
-    char=${text:i:1}
-    case "$char" in
-      '"') printf '\\"' ;;
-      \\) printf '\134\134' ;;
-      *)
-        if [[ $char == [[:cntrl:]] ]]; then
-          printf -v code '%d' "'$char"
-          printf '\\u%04x' "$code"
-        else printf '%s' "$char"; fi ;;
-    esac
-  done
-  printf '"'
+  # No byte-by-byte Bash substring scans. A here-string adds one final LF;
+  # awk emits separators only between records, preserving original trailing LFs.
+  if [[ $1 != *[[:cntrl:]\"\\]* ]]; then printf '"%s"' "$1"; return; fi
+  LC_ALL=C awk '
+    BEGIN {
+      for (i=1; i<32; i++) escape[sprintf("%c",i)] = sprintf("\\u%04x",i)
+      escape["\""] = "\\\""; escape["\\"] = "\\\\"
+      printf "\""
+    }
+    NR > 1 { printf "\\n" }
+    {
+      for (i=1; i<=length($0); i++) {
+        c = substr($0,i,1)
+        printf "%s", (c in escape ? escape[c] : c)
+      }
+    }
+    END { printf "\"" }
+  ' <<< "$1"
 }
 audit_write() (
   umask 077
   local directory=$1 action=$2 event=$3 status=$4 started=$5 host=$6
   local logfile timestamp finished duration record
+  if [[ ${TTY_MODE:-0} == 2 ]]; then action="[interactive] $action"; fi
   mkdir -p -- "$directory" || return
   chmod 700 -- "$directory" || return
   logfile="$directory/$(date +%Y-%m-%d)"
@@ -180,9 +209,14 @@ audit_write() (
   finished=$(date +%s)
   duration=$((finished - started))
   if [[ $AUDIT_FORMAT == json ]]; then
+    local field quoted
+    local -a fields=()
+    for field in "$timestamp" "$RUN_ID" "$AUDIT_USER" "$host" "$event" "$action"; do
+      quoted=$(json_string "$field") || return 1
+      fields+=("$quoted")
+    done
     record=$(printf '{"timestamp":%s,"run_id":%s,"operator":%s,"host":%s,"event":%s,"action":%s,"started_at":%s,"finished_at":%s,"duration_seconds":%s,"exit_status":%s}' \
-      "$(json_string "$timestamp")" "$(json_string "$RUN_ID")" "$(json_string "$AUDIT_USER")" \
-      "$(json_string "$host")" "$(json_string "$event")" "$(json_string "$action")" \
+      "${fields[@]}" \
       "$started" "$([[ $event == finish ]] && printf '%s' "$finished" || printf null)" \
       "$([[ $event == finish ]] && printf '%s' "$duration" || printf null)" "$status") || return
   else
@@ -217,6 +251,8 @@ event=$7
 status=$8
 started=$9
 tty=${10:-0}
+TTY_MODE=$tty
+if [[ $tty == 2 && ( ! -t 0 || ! -t 1 || ! -t 2 ) ]]; then echo "Error: No remote PTY" >&2; exit 1; fi
 if [[ $mode == execute ]]; then started=$(date +%s); fi
 if [[ $mode == execute && $tty == 1 ]]; then
   # A pager would block the allocated terminal waiting for a keystroke that the
@@ -248,21 +284,25 @@ remote_audit() {
   encoded=$(printf '%s' "$action" | base64 | tr -d '\n') || return
   destination="${USER_MAP[$host]}@${HOST_IP[$host]}"
   payload="bash -c $(sq "$REMOTE_WRAPPER") -- $(sq "$encoded") $(sq "$AUDIT_USER") $(sq "$mode") $(sq "$RUN_ID") $(sq "$AUDIT_FORMAT") $(sq "$host") $(sq "$event") $(sq "$status") $(sq "$started") $(sq "$TTY_MODE")"
-  # A pseudo-terminal has no end-of-file: forwarding a closed pipe into one leaves
-  # the remote command blocked on input that can never arrive, so tty runs read
-  # from /dev/null and take piped or binary data as files instead.
-  if (( TTY_MODE )); then
-    env "${SSH_ENV[@]}" ssh "${SSH_OPTIONS[@]}" "$destination" "$payload" </dev/null &
+  local -a runner=(env "${SSH_ENV[@]}")
+  # Foreground mode keeps SSH in the terminal process group for input and resize.
+  if [[ -n $DEADLINE && $mode == execute ]]; then
+    runner+=(timeout --foreground --kill-after=5 "$DEADLINE")
+  fi
+  runner+=(ssh "${SSH_OPTIONS[@]}" "$destination" "$payload")
+  if (( TTY_MODE == 1 )); then
+    "${runner[@]}" </dev/null &
   else
-    env "${SSH_ENV[@]}" ssh "${SSH_OPTIONS[@]}" "$destination" "$payload" <&0 &
+    "${runner[@]}" <&0 &
   fi
   connection=$!
-  trap 'kill "$connection" 2>/dev/null || true; wait "$connection" 2>/dev/null || true' EXIT
+  trap 'trap "" INT TERM HUP; kill "$connection" 2>/dev/null || true; wait "$connection" 2>/dev/null || true' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  trap 'exit 129' HUP
   local status=0
   wait "$connection" || status=$?
-  trap - EXIT INT TERM
+  trap - EXIT INT TERM HUP
   return "$status"
 }
 
@@ -338,7 +378,7 @@ if [[ ${1:-} == doctor ]]; then
   require_not_tty doctor
   [[ $# -le 2 ]] || { usage >&2; exit 1; }
   status=0
-  for dependency in bash ssh scp base64 gzip date mktemp chmod touch mv wc sort tr cat grep rm env; do
+  for dependency in bash ssh scp base64 gzip date mktemp chmod touch mv wc awk flock ln cmp timeout sort tr cat grep rm env; do
     if ! command -v "$dependency" >/dev/null; then printf 'MISSING %s\n' "$dependency"; status=1; fi
   done
   [[ $status -eq 0 ]] || exit "$status"
@@ -355,7 +395,7 @@ if [[ ${1:-} == doctor ]]; then
     # shellcheck disable=SC2016
     diagnostic='set -euo pipefail
 (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))
-for dependency in base64 gzip date mktemp chmod touch mv wc; do command -v "$dependency" >/dev/null; done
+for dependency in base64 gzip date mktemp chmod touch mv wc awk flock ln cmp; do command -v "$dependency" >/dev/null; done
 [[ $(printf dGVzdA== | base64 -d) == test ]]
 [[ $(mv --help) == *--no-target-directory* ]]
 umask 077
@@ -384,15 +424,21 @@ if [[ "${1:-}" == prune ]]; then
   PRUNE_DAYS=90
   PRUNE_APPLY=0
   PRUNE_REMOTE=''
+  scope=''
   shift
   while [[ $# -gt 0 ]]; do
     case $1 in
       --days|--remote)
         [[ $# -ge 2 ]] || { printf 'Error: %s requires a value\n' "$1" >&2; exit 1; }
-        if [[ $1 == --days ]]; then PRUNE_DAYS=$2; else PRUNE_REMOTE=$2; fi
+        if [[ $1 == --days ]]; then
+          PRUNE_DAYS=$2
+        else
+          [[ -z $scope && -n $2 ]] || { echo 'Error: Specify one nonempty prune scope' >&2; exit 1; }
+          scope=remote; PRUNE_REMOTE=$2
+        fi
         shift 2 ;;
       --apply) PRUNE_APPLY=1; shift ;;
-      --local) PRUNE_REMOTE=''; shift ;;
+      --local) [[ -z $scope ]] || { echo 'Error: Specify one prune scope' >&2; exit 1; }; scope=local; shift ;;
       --help|-h) usage; exit 0 ;;
       *) printf 'Error: Unknown prune option: %s\n' "$1" >&2; exit 1 ;;
     esac
@@ -411,10 +457,14 @@ if [[ "${1:-}" == prune ]]; then
   # Compress closed audit logs in place. An archive is created and verified
   # before its source is removed, so a failed compression never loses a record.
   # Never deletes archives. Kept self-contained: shipped to hosts with declare -f.
-  prune_dir() {
+  prune_dir() (
     local dir=$1 cutoff_num=$2 apply=$3
     local file base stamp today size newsize new temporary
     local count=0 skipped=0 failed=0 before=0 after=0
+    if [[ $apply == 1 ]]; then
+      exec 9< "$dir" || return 1
+      flock -n 9 || { printf 'Error: Cannot lock %s for pruning\n' "$dir" >&2; return 1; }
+    fi
     today=$(date +%F) || return 1
     today=${today//-/}
     [[ $today =~ ^[0-9]{8}$ ]] || { echo 'Error: Unexpected remote date format' >&2; return 1; }
@@ -472,12 +522,12 @@ if [[ "${1:-}" == prune ]]; then
         failed=$((failed + 1))
         continue
       fi
-      if ! chmod 600 -- "$temporary" || ! mv -fT -- "$temporary" "$new"; then
+      if ! chmod 600 -- "$temporary" || ! ln -T -- "$temporary" "$new"; then
         rm -f -- "$temporary"
         failed=$((failed + 1))
         continue
       fi
-      if ! rm -f -- "$file"; then
+      if ! rm -f -- "$temporary" || ! rm -f -- "$file"; then
         printf 'error: could not remove archived source: %s\n' "$file" >&2
         failed=$((failed + 1))
         continue
@@ -496,7 +546,7 @@ if [[ "${1:-}" == prune ]]; then
         "$dir" "$count" "$before" "$skipped" "$failed"
     fi
     [[ $failed -eq 0 ]]
-  }
+  )
   status=0
   if [[ -n $PRUNE_REMOTE ]]; then
     remote_prune="$(declare -f prune_dir)"$'\n'"prune_dir \"\$HOME/.ssh-audit\" $cutoff_number $PRUNE_APPLY"
@@ -578,12 +628,13 @@ if [[ "${1:-}" == scp ]]; then
   exit "$EXIT_CODE"
 fi
 
-if [[ $# -lt 2 ]]; then
+if [[ $# -ne 2 ]]; then
+  echo "Error: Pass one target and one quoted command" >&2
   usage >&2
   exit 1
 fi
 ALIAS="$1"; shift
-CMD="$*"
+CMD="$1"
 if [[ -z "$CMD" ]]; then
   printf 'Error: No command specified\n' >&2
   exit 1
@@ -593,13 +644,24 @@ run_command() {
   local host=$1 action="${USER_MAP[$1]}@${HOST_IP[$1]}: $CMD" status=0 started connection
   started=$(date +%s)
   log_local "$host" "$action" start null "$started" || return 1
+  # A force-killed SSH client cannot undo raw mode. Restore the caller's
+  # terminal only after the client has stopped, including during cancellation.
+  local saved_tty=''
+  if (( TTY_MODE == 2 )); then saved_tty=$(stty -g) || return 1; fi
+  restore_terminal() {
+    if [[ -n $saved_tty ]]; then
+      stty "$saved_tty" || echo 'Warning: Could not restore local terminal' >&2
+    fi
+  }
   remote_audit "$host" "$CMD" execute start null "$started" <&0 &
   connection=$!
-  trap 'kill "$connection" 2>/dev/null || true; wait "$connection" 2>/dev/null || true' EXIT
+  trap 'trap "" INT TERM HUP; kill "$connection" 2>/dev/null || true; wait "$connection" 2>/dev/null || true; restore_terminal' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  trap 'exit 129' HUP
   wait "$connection" || status=$?
-  trap - EXIT INT TERM
+  restore_terminal
+  trap - EXIT INT TERM HUP
   if [[ $status -ne 0 ]]; then action="FAILED (exit $status): $action"; fi
   log_local "$host" "$action" finish "$status" "$started" || echo 'Warning: Could not log command result locally' >&2
   return "$status"
@@ -632,23 +694,41 @@ else
   trap cleanup_parallel EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  # Bound concurrency in batches; output is replayed in sorted host order.
-  for ((offset=0; offset<${#targets[@]}; offset+=JOBS)); do
-    pids=()
-    batch=("${targets[@]:offset:JOBS}")
-    for host in "${batch[@]}"; do
+  # wait -p identifies the completed worker on Bash 5.1+. On older Bash
+  # wait for the oldest outstanding worker instead of requiring a new runtime.
+  declare -A by_pid=()
+  next=0
+  while (( next < ${#targets[@]} || ${#pids[@]} )); do
+    while (( next < ${#targets[@]} && ${#pids[@]} < JOBS )); do
+      host=${targets[next++]}
       run_command "$host" </dev/null >"$output_dir/$host.out" 2>"$output_dir/$host.err" &
-      pids[$host]=$!
+      pid=$!
+      pids[$host]=$pid
+      by_pid[$pid]=$host
     done
-    for host in "${batch[@]}"; do
-      status=0
-      wait "${pids[$host]}" || status=$?
-      unset 'pids[$host]'
-      results[$host]=$status
-      printf '=== %s (%s) ===\n' "$host" "${HOST_IP[$host]}"
-      cat "$output_dir/$host.out"
-      cat "$output_dir/$host.err" >&2
-    done
+    status=0
+    done_pid=''
+    if (( BASH_VERSINFO[0]*100 + BASH_VERSINFO[1] >= 501 )); then
+      wait -n -p done_pid "${pids[@]}" || status=$?
+    fi
+    if [[ -z ${done_pid:-} ]]; then
+      # Also covers already completed children that wait -n did not select.
+      for host in "${targets[@]}"; do
+        [[ -n ${pids[$host]:-} ]] || continue
+        done_pid=${pids[$host]}
+        status=0
+        wait "$done_pid" || status=$?
+        break
+      done
+    fi
+    host=${by_pid[$done_pid]}
+    results[$host]=$status
+    unset 'pids[$host]' 'by_pid[$done_pid]'
+  done
+  for host in "${targets[@]}"; do
+    printf '=== %s (%s) ===\n' "$host" "${HOST_IP[$host]}"
+    cat "$output_dir/$host.out"
+    cat "$output_dir/$host.err" >&2
   done
 fi
 printf '\nHost summary (run %s):\n' "$RUN_ID"

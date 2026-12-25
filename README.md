@@ -10,7 +10,10 @@ host groups, diagnostics, and bounded parallel commands.
 - Unix utilities including `base64` with `-d` support, `gzip`, `date`, `mktemp`, and
   GNU `mv` with `-T` support locally and remotely. `-T` prevents destination
   directory races during fallback replacement. Install GNU coreutils where these
-  are unavailable. `gzip` is only needed for `prune`.
+  are unavailable. `gzip` is only needed for `prune`. Applying prune also requires
+  `flock` on directories, `cmp`, GNU `ln -T` and hard-link support. JSON uses
+  `awk` for escaping. Terminal modes and `--timeout` require GNU `timeout` locally.
+  `--interactive` also uses local `stty` to restore terminal settings on exit.
 - SSH key authentication and trusted host keys configured beforehand. Connections
   use `BatchMode=yes`; authentication does not prompt.
 
@@ -60,7 +63,7 @@ SSH_HOSTS_CONF=/etc/ssh-hosts.conf ./ssh-remote.sh hosts
 ```
 
 Options precede the target or subcommand. Pass the remote shell command as one
-quoted argument. Commands run with `bash -c`. A single-host invocation returns
+quoted argument; extra arguments are rejected rather than joined. Commands run with `bash -c`. A single-host invocation returns
 the remote exit status (or SSH's error status).
 
 `all` visits aliases in sorted order, continues after failures, prints each host's
@@ -68,7 +71,9 @@ exit status in a final summary, and returns 1 if any host failed. The same run I
 links all records from an invocation. Sequential commands forward stdin; stdin
 is shared and is not replayed for every host.
 
-`--jobs N` runs up to N hosts concurrently in batches (default 1; maximum 9999).
+`--jobs N` runs up to N hosts concurrently (default 1; maximum 9999).
+Bash 5.1+ refills slots as workers finish; older Bash waits for the oldest
+outstanding worker. Output is replayed after all workers finish.
 Each host's stdout and stderr are buffered in private temporary files, then
 printed under its header in sorted order. Parallel commands receive `/dev/null`
 as stdin. Output storage grows with command output. Interrupting a parallel run
@@ -78,7 +83,28 @@ their audit results; interrupted commands may have only a start record.
 
 ## Interactive terminal
 
-By default commands run without a pseudo-terminal, which is right for scripts and
+```bash
+./ssh-remote.sh --interactive web01 'top'
+./ssh-remote.sh --timeout 90 --interactive web01 'read -rp "Label: " label; echo "$label"'
+```
+
+`--interactive` requires a terminal on local stdin and stdout and a single
+alias and command. It forwards input, terminal size changes and control keys,
+disables SSH escapes and keeps noninteractive SSH authentication
+(`BatchMode=yes`). It does not grant privileges. Do not submit credentials via
+an automation transcript. Both logs mark the launch `[interactive]`; neither
+records keystrokes or subsequent commands inside an interactive shell.
+
+`--timeout SEC` (1–999999) limits each local SSH command connection, including
+setup. Defaults: 1800 seconds for interactive, 300 for `--tty`, otherwise no
+deadline. Expiration normally returns 124; after five more seconds a forced
+kill may return 137. These codes can also come from the command. Disconnecting
+cannot guarantee remote descendants stop or that the remote finish record lands.
+The option is not available for transfers, diagnostics, or pruning.
+
+## Noninteractive terminal output
+
+By default commands explicitly disable PTY allocation even with `RequestTTY force`, which is right for scripts and
 for anything whose output you intend to parse. Some programs refuse to run, or
 switch to a different mode, unless they see a terminal — `--tty` allocates one for
 a single host:
@@ -91,8 +117,8 @@ a single host:
 It forces `ssh -tt`, so it works from a caller whose own stdin is a pipe. Four
 consequences are deliberate, and each exists to stop a hang:
 
-- **stdin is `/dev/null`.** A terminal has no end-of-file, so a command reading
-  stdin would block forever waiting for a keystroke that cannot arrive.
+- **stdin is `/dev/null`.** Ordinary reads get EOF. A program opening
+  `/dev/tty` directly can still wait until the deadline.
   `[ -t 1 ]` and `[ -t 2 ]` are true, `[ -t 0 ]` is false. Send data as a file or
   base64 instead of on stdin.
 - **Pagers are set to `cat`** (`PAGER`, `SYSTEMD_PAGER`, `GIT_PAGER`, `MANPAGER`),
@@ -104,7 +130,7 @@ consequences are deliberate, and each exists to stop a hang:
 becomes `xterm-256color`; override with `SSH_TTY_TERM`. The window size is the
 server default because the caller has no terminal to report one.
 
-`--tty` is rejected for `all`, `@group`, `scp`, `prune`, `doctor`, `hosts` and
+Both terminal modes are rejected for `all`, `@group`, `scp`, `prune`, `doctor`, `hosts` and
 `groups`: parallel runs replay buffered output with stdin on `/dev/null`, and the
 other subcommands never execute a remote command.
 
@@ -142,7 +168,7 @@ All command, transfer, fallback, audit, and diagnostic SSH connections use:
 | `SSH_KEEPALIVE_INTERVAL` | `15` | SSH server-alive interval in seconds |
 | `SSH_KEEPALIVE_COUNT` | `3` | Missed keepalives before disconnecting |
 | `SSH_REMOTE_SSH_CONFIG` | unset | Optional OpenSSH config passed with `-F` |
-| `SSH_TTY_TERM` | local `TERM`, else `xterm-256color` | `TERM` sent for `--tty` runs |
+| `SSH_TTY_TERM` | local `TERM`, else `xterm-256color` | `TERM` sent for terminal modes |
 
 Timeout and keepalive values must be positive integers. These settings detect
 connection problems; they do not impose a wall-clock limit on a responsive remote
@@ -256,7 +282,7 @@ Nothing expires on its own; `prune` bounds the growth explicitly.
 
 Files named `YYYY-MM-DD.log` and `YYYY-MM-DD.jsonl` dated before the cutoff are
 compressed in place to `…gz`. The archive is written to a temporary file, verified
-with `gzip -t`, and only then moved into place with the source removed, so a failed
+with `gzip -t`, and only then linked into place with the source removed, so a failed
 or interrupted compression never loses a record; a leftover temporary file is named
 `*.prune.*` and is safe to remove. The script never deletes an archive — removing
 those stays a human decision. These logs compress roughly 10:1, and `zgrep` searches
@@ -266,8 +292,10 @@ The current day's file is always skipped, even when a host clock disagrees with 
 machine that computed the cutoff, because it is still being appended to. Symlinked
 entries are skipped and reported. An existing `…gz` is never overwritten, so a
 partially restored archive cannot be silently replaced. `--days` accepts 1-9999.
-Without `--apply` nothing is written; the run only reports candidates and byte
-counts, so a first look at a new host is always read-only. `--remote` ships the same
+An apply run takes a nonblocking directory lock and fails if another pruner
+holds it. Archive publication never replaces a competing file. Select at most
+one scope; an empty remote selector is rejected. Without `--apply` no files are
+compressed; remote dry runs still write normal audit records. `--remote` ships the same
 logic to each selected host through the normal audited command path, so the prune
 itself appears in both logs; `--local` is the default. With `--remote`, SSH's own
 failure status (255: unreachable or unauthenticated) is a warning that continues
