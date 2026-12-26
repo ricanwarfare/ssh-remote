@@ -31,6 +31,8 @@ and may leave no remote finish record. Logs tag it with [interactive].
 300 for --tty, 1800 for --interactive, otherwise unlimited). Not for subcommands.
 Connection settings: SSH_CONNECT_TIMEOUT (10), SSH_KEEPALIVE_INTERVAL (15),
 SSH_KEEPALIVE_COUNT (3), SSH_REMOTE_SSH_CONFIG (optional OpenSSH config).
+Host keys must already be trusted; agent/X11/port forwarding is always off.
+Config files must be owned by you or root and not group/world-writable.
 Prune compresses audit logs older than --days (90) and never deletes an archive;
 without --apply it only reports. --remote prunes ~/.ssh-audit on the hosts.
 HELP
@@ -89,13 +91,37 @@ if (( TTY_MODE )); then
     DEADLINE=${DEADLINE:-300}
   fi
 fi
-SSH_OPTIONS+=(-o BatchMode=yes -o "ConnectTimeout=$CONNECT_TIMEOUT"
+# Config files decide where commands run, so refuse ones another account can
+# rewrite: regular file, no symlink, owned by the caller or root, and not
+# group/world-writable. A root-owned /etc config stays usable read-only.
+check_config_file() {
+  local path=$1 owner mode
+  [[ -f $path && ! -L $path ]] || {
+    printf 'Error: Config must be a regular file, not a symlink: %s\n' "$path" >&2; return 1; }
+  read -r owner mode < <(stat -c '%u %a' -- "$path") || return 1
+  [[ $owner =~ ^[0-9]+$ && $mode =~ ^[0-9]+$ ]] || return 1
+  if [[ $owner != "$EUID" && $owner != 0 ]] || (( (8#$mode & 8#022) != 0 )); then
+    printf 'Error: Config must be owned by you or root and not group/world-writable (chmod 600): %s\n' "$path" >&2
+    return 1
+  fi
+}
+# Command-line options outrank any SSH config file, so pin the session shape
+# here: verified host keys, and no agent, X11, port, or local-command
+# forwarding sneaking in from ~/.ssh/config. Using an agent to authenticate
+# still works; forwarding it to the remote host does not.
+SSH_OPTIONS+=(-o BatchMode=yes -o StrictHostKeyChecking=yes
+  -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes
+  -o PermitLocalCommand=no -o Tunnel=no
+  -o "ConnectTimeout=$CONNECT_TIMEOUT"
   -o "ServerAliveInterval=$KEEPALIVE_INTERVAL" -o "ServerAliveCountMax=$KEEPALIVE_COUNT")
 # Use -o, not scp -T (which disables filename checks).
 # Terminal modes quiet ssh's own stderr chatter (such as "Connection to host
 # closed.") without hiding connection or authentication errors.
 if (( TTY_MODE )); then SSH_OPTIONS+=(-o EscapeChar=none -o LogLevel=ERROR); else SSH_OPTIONS+=(-o RequestTTY=no); fi
-if [[ -n ${SSH_REMOTE_SSH_CONFIG:-} ]]; then SSH_OPTIONS+=(-F "$SSH_REMOTE_SSH_CONFIG"); fi
+if [[ -n ${SSH_REMOTE_SSH_CONFIG:-} ]]; then
+  check_config_file "$SSH_REMOTE_SSH_CONFIG" || exit 1
+  SSH_OPTIONS+=(-F "$SSH_REMOTE_SSH_CONFIG")
+fi
 # ssh forwards the local TERM for the allocated terminal; an inherited dumb
 # value makes curses tools refuse to start, so replace it unless asked not to.
 SSH_ENV=()
@@ -106,10 +132,11 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF_FILE="${SSH_HOSTS_CONF:-$SCRIPT_DIR/ssh-hosts.conf}"
-if [[ ! -f "$CONF_FILE" ]]; then
+if [[ ! -e "$CONF_FILE" ]]; then
   printf 'Error: Host config not found at %s\n' "$CONF_FILE" >&2
   exit 1
 fi
+check_config_file "$CONF_FILE" || exit 1
 
 declare -A HOST_IP=() USER_MAP=()
 line=0
@@ -137,7 +164,8 @@ fi
 # Groups live separately so existing three-field host files remain valid.
 declare -A GROUP_MAP=()
 GROUP_FILE=${SSH_HOST_GROUPS_CONF:-$SCRIPT_DIR/ssh-groups.conf}
-if [[ -e $GROUP_FILE ]]; then
+if [[ -e $GROUP_FILE || -L $GROUP_FILE ]]; then
+  check_config_file "$GROUP_FILE" || exit 1
   line=0
   while read -r group members || [[ -n $group ]]; do
     line=$((line + 1))
@@ -170,12 +198,40 @@ select_hosts() {
 }
 
 LOCAL_LOG_DIR="${SSH_AUDIT_LOG_DIR:-$HOME/.ssh-audit-logs}"
-AUDIT_USER="${SSH_AUDIT_USER:-$(whoami)}"
+# The operator label is evidence, so it comes from the account running the
+# wrapper. There is deliberately no environment override to sign another name.
+AUDIT_USER="$(whoami)"
 # Quote each argument for the login shell used by ssh (which joins arguments).
 sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 # Keep ordinary commands readable; escape control characters into one log line.
 log_text() {
   if [[ "$1" == *[[:cntrl:]]* ]]; then printf '%q' "$1"; else printf '%s' "$1"; fi
+}
+# Mask common credential shapes before an action reaches either audit log.
+# Best-effort only: a secret in an unrecognized shape still lands in the log,
+# so commands should keep secrets out of argv regardless. Execution is
+# unaffected; only the recorded action is masked.
+redact_with() {
+  local pattern=$1 suffix_group=${2:-0} out='' rest=$REDACT_TEXT match
+  while [[ $rest =~ $pattern ]]; do
+    match=${BASH_REMATCH[0]}
+    out+=${rest%%"$match"*}${BASH_REMATCH[1]}'[REDACTED]'
+    if (( suffix_group )); then out+=${BASH_REMATCH[$suffix_group]}; fi
+    rest=${rest#*"$match"}
+  done
+  REDACT_TEXT=$out$rest
+}
+redact_action() {
+  local REDACT_TEXT=$1
+  local dquote='"[^"]*"' squote="'[^']*'"
+  local value="($dquote|$squote|[^[:space:];&|]+)"
+  local keyword='(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)'
+  shopt -s nocasematch
+  redact_with '(://[^/@[:space:]]+:)[^/@[:space:]]+(@)' 2
+  redact_with "(bearer[[:space:]]+)[A-Za-z0-9._~+/=-]+"
+  redact_with "([A-Za-z0-9_.-]*${keyword}[A-Za-z0-9_.-]*[[:space:]]*[:=][[:space:]]*)$value"
+  redact_with "(--[A-Za-z0-9-]*${keyword}[A-Za-z0-9-]*[[:space:]]+)$value"
+  printf '%s' "$REDACT_TEXT"
 }
 # Pure Bash JSON escaping keeps remote logging independent of Python/jq.
 json_string() {
@@ -202,10 +258,14 @@ audit_write() (
   umask 077
   local directory=$1 action=$2 event=$3 status=$4 started=$5 host=$6
   local logfile timestamp finished duration record
+  # Sentinel preserves trailing newlines removed by command substitution.
+  action=$(redact_action "$action"; printf '.')
+  action=${action%.}
   case ${TTY_MODE:-0} in
     1) action="[tty] $action" ;;
     2) action="[interactive] $action" ;;
   esac
+  [[ ! -L $directory ]] || { echo 'Error: Refusing symlink audit directory' >&2; return 1; }
   mkdir -p -- "$directory" || return
   chmod 700 -- "$directory" || return
   logfile="$directory/$(date +%Y-%m-%d)"
@@ -231,19 +291,20 @@ audit_write() (
   fi
   printf '%s\n' "$record" >> "$logfile"
 )
-RUN_ID=${SSH_REMOTE_RUN_ID:-$(date -u '+%Y%m%dT%H%M%SZ')-$$-$RANDOM}
+RUN_ID="$(date -u '+%Y%m%dT%H%M%SZ')-$$-$RANDOM"
 # This value appears unescaped in text metadata; prevent forged records.
 [[ $RUN_ID =~ ^[a-zA-Z0-9_.-]+$ ]] || { echo 'Error: Invalid run ID' >&2; exit 1; }
 log_local() (
   umask 077
   local host=$1 action=$2 event=${3:-start} status=${4:-null} started=${5:-$SECONDS_STARTED}
+  [[ ! -L $LOCAL_LOG_DIR ]] || { echo 'Error: Refusing symlink audit directory' >&2; return 1; }
   mkdir -p -- "$LOCAL_LOG_DIR" && chmod 700 -- "$LOCAL_LOG_DIR" || return
   audit_write "$LOCAL_LOG_DIR/$host-${HOST_IP[$host]}" "$action" "$event" "$status" "$started" "$host"
 )
 SECONDS_STARTED=$(date +%s)
 
 # Send the wrapper as a quoted command, leaving SSH stdin for the user's command.
-REMOTE_WRAPPER="$(declare -f log_text json_string audit_write)
+REMOTE_WRAPPER="$(declare -f log_text redact_with redact_action json_string audit_write)
 $(cat <<'REMOTE'
 set -euo pipefail
 # A sentinel preserves trailing newlines removed by command substitution.
@@ -385,7 +446,7 @@ if [[ ${1:-} == doctor ]]; then
   require_not_tty doctor
   [[ $# -le 2 ]] || { usage >&2; exit 1; }
   status=0
-  for dependency in bash ssh scp base64 gzip date mktemp chmod touch mv wc awk flock ln cmp timeout sort tr cat grep rm env; do
+  for dependency in bash ssh scp base64 gzip date mktemp chmod touch mv wc awk flock ln cmp timeout sort tr cat grep rm env stat; do
     if ! command -v "$dependency" >/dev/null; then printf 'MISSING %s\n' "$dependency"; status=1; fi
   done
   [[ $status -eq 0 ]] || exit "$status"
@@ -393,6 +454,7 @@ if [[ ${1:-} == doctor ]]; then
   [[ $(printf dGVzdA== | base64 -d) == test ]] || { echo 'Error: base64 -d required' >&2; exit 1; }
   [[ $(mv --help) == *--no-target-directory* ]] || { echo 'Error: GNU mv (-T) required' >&2; exit 1; }
   printf 'OK local dependencies and configuration\n'
+  [[ ! -L $LOCAL_LOG_DIR ]] || { echo 'Error: Refusing symlink audit directory' >&2; exit 1; }
   mkdir -p -- "$LOCAL_LOG_DIR" && chmod 700 -- "$LOCAL_LOG_DIR" || exit 1
   probe=$(mktemp "$LOCAL_LOG_DIR/.doctor.XXXXXX") || exit 1
   rm -f -- "$probe"
@@ -406,6 +468,7 @@ for dependency in base64 gzip date mktemp chmod touch mv wc awk flock ln cmp; do
 [[ $(printf dGVzdA== | base64 -d) == test ]]
 [[ $(mv --help) == *--no-target-directory* ]]
 umask 077
+[[ ! -L "$HOME/.ssh-audit" ]]
 mkdir -p "$HOME/.ssh-audit"
 chmod 700 "$HOME/.ssh-audit"
 probe=$(mktemp "$HOME/.ssh-audit/.doctor.XXXXXX")
@@ -468,6 +531,7 @@ if [[ "${1:-}" == prune ]]; then
     local dir=$1 cutoff_num=$2 apply=$3
     local file base stamp today size newsize new temporary
     local count=0 skipped=0 failed=0 before=0 after=0
+    [[ ! -L $dir ]] || { printf 'Error: Refusing symlink audit directory: %s\n' "$dir" >&2; return 1; }
     if [[ $apply == 1 ]]; then
       exec 9< "$dir" || return 1
       flock -n 9 || { printf 'Error: Cannot lock %s for pruning\n' "$dir" >&2; return 1; }
@@ -572,6 +636,10 @@ if [[ "${1:-}" == prune ]]; then
       fi
     done < <(select_hosts "$PRUNE_REMOTE")
     exit "$status"
+  fi
+  if [[ -L $LOCAL_LOG_DIR ]]; then
+    printf 'Error: Refusing symlink audit directory: %s\n' "$LOCAL_LOG_DIR" >&2
+    exit 1
   fi
   if [[ ! -d $LOCAL_LOG_DIR ]]; then
     printf 'No local audit directory at %s\n' "$LOCAL_LOG_DIR"

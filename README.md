@@ -14,8 +14,12 @@ host groups, diagnostics, and bounded parallel commands.
   `flock` on directories, `cmp`, GNU `ln -T` and hard-link support. JSON uses
   `awk` for escaping. Terminal modes and `--timeout` require GNU `timeout` locally.
   `--interactive` also uses local `stty` to restore terminal settings on exit.
+- GNU `stat` locally, to verify config file ownership and permissions.
 - SSH key authentication and trusted host keys configured beforehand. Connections
-  use `BatchMode=yes`; authentication does not prompt.
+  use `BatchMode=yes` and `StrictHostKeyChecking=yes`; authentication does not
+  prompt, and an unknown or changed host key fails the connection. Agent, X11,
+  port, tunnel, and local-command forwarding are always disabled, whatever the
+  SSH config says; using an agent to authenticate still works.
 
 ## Setup
 
@@ -23,6 +27,7 @@ host groups, diagnostics, and bounded parallel commands.
 git clone https://github.com/ricanwarfare/ssh-remote.git
 cd ssh-remote
 cp ssh-hosts.conf.example ssh-hosts.conf
+chmod 600 ssh-hosts.conf
 ```
 
 Edit `ssh-hosts.conf` with exactly three whitespace-separated fields per entry:
@@ -38,7 +43,11 @@ Blank lines and full-line comments are ignored. Aliases may contain lowercase
 letters, digits, underscores, and hyphens. `all`, `hosts`, `groups`, `doctor`, `prune`, and
 `scp` are reserved. Duplicate aliases, missing fields, and extra fields are
 rejected with a line number. Use unbracketed IPv6 addresses; the wrapper adds
-brackets for SCP. The private config file is ignored by Git.
+brackets for SCP. The private config file is ignored by Git. Because the config
+decides where commands run, the wrapper refuses a host, group, or SSH config
+file that is a symlink, is owned by someone other than you or root, or is
+group/world-writable. A root-owned `/etc/ssh-hosts.conf` therefore works
+read-only; a personal config wants `chmod 600`.
 
 Override its location with `SSH_HOSTS_CONF`:
 
@@ -183,7 +192,9 @@ All command, transfer, fallback, audit, and diagnostic SSH connections use:
 
 Timeout and keepalive values must be positive integers. These settings detect
 connection problems; they do not impose a wall-clock limit on a responsive remote
-command. An OpenSSH config can supply ports, identity files, or jump hosts.
+command. An OpenSSH config can supply ports, identity files, or jump hosts, but
+it cannot re-enable forwarding or weaken host-key checking: the wrapper's
+command-line options outrank it.
 
 ```bash
 SSH_CONNECT_TIMEOUT=5 ./ssh-remote.sh web01 "uptime"
@@ -244,11 +255,20 @@ Terminal-mode runs prefix the action in both logs and both formats: `[tty] `
 for `--tty` and `[interactive] ` for `--interactive`. Neither mode records
 keystrokes or commands typed inside a remote shell.
 
-Set `SSH_AUDIT_LOG_DIR` to override the local root and `SSH_AUDIT_USER` to override
-the operator label (default: `whoami`). Audit directories are created with 0700
+Set `SSH_AUDIT_LOG_DIR` to override the local root. The operator label is the
+account running the wrapper (`whoami`) and the run ID is generated per
+invocation; neither has an environment override, so a caller cannot sign
+another name or forge a run link. Audit directories are created with 0700
 permissions and files with 0600; directories and the current file also have their
 permissions repaired on use. Historical files are not automatically modified.
-Symlink audit files are rejected. The command's original umask is preserved.
+Symlink audit files and directories are rejected. The command's original umask
+is preserved.
+
+Common credential shapes in the recorded action — `password=…`, `--token …`,
+`Authorization: Bearer …`, credentials in a URL — are masked as `[REDACTED]`
+in both logs. This is best-effort: a secret in an unrecognized shape is still
+recorded, so keep secrets out of command arguments regardless. Masking affects
+only the log; the command itself runs exactly as given.
 
 Timestamps are UTC; daily filenames use each machine's local date. Control
 characters in text-log commands, paths, and operator labels are rendered using
@@ -282,8 +302,11 @@ warning while preserving the transfer exit status. Input supplied through stdin
 is not recorded.
 
 These are operational records, not tamper-proof audit trails: the account running
-commands can edit them, and operator labels can be overridden. Commands may
-contain secrets.
+commands can edit them, and anyone holding the SSH key can bypass the wrapper
+entirely with plain `ssh`. The wrapper makes agent and operator activity
+visible; it does not restrict what the key can do. For enforcement, pair it
+with a dedicated low-privilege account and key per host, `authorized_keys`
+restrictions, Tailscale SSH ACLs, or a system such as Teleport.
 
 ### Retention
 
