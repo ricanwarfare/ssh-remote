@@ -346,7 +346,8 @@ class SSHRemoteTests(WrapperHarness):
 
     def test_hardened_ssh_options_reach_ssh_and_scp(self):
         hardened = ['StrictHostKeyChecking=yes', 'ForwardAgent=no', 'ForwardX11=no',
-                    'ClearAllForwardings=yes', 'PermitLocalCommand=no', 'Tunnel=no']
+                    'ClearAllForwardings=yes', 'PermitLocalCommand=no', 'Tunnel=no',
+                    'ControlMaster=no', 'ControlPath=none', 'ControlPersist=no']
         result = self.run_script('web', 'true')
         self.assertEqual(result.returncode, 0, result.stderr)
         args = (self.remote / 'ssh-args').read_text().splitlines()
@@ -411,6 +412,31 @@ class SSHRemoteTests(WrapperHarness):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.remote / 'SHOULD_NOT_RUN').exists())
         self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_trailing_slash_does_not_bypass_symlink_audit_directory_guard(self):
+        elsewhere = self.root / 'elsewhere'
+        elsewhere.mkdir()
+        link = self.root / 'log-link'
+        link.symlink_to(elsewhere, target_is_directory=True)
+        for suffix in ('/', '/.', '//', '/./'):
+            with self.subTest(suffix=suffix):
+                result = self.run_script('web', 'true', SSH_AUDIT_LOG_DIR=str(link) + suffix)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('symlink audit directory', result.stderr)
+                self.assertFalse((self.root / 'calls').exists())
+                self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_trailing_slash_does_not_bypass_doctor_or_prune_symlink_guard(self):
+        elsewhere = self.root / 'elsewhere'
+        elsewhere.mkdir()
+        link = self.root / 'log-link'
+        link.symlink_to(elsewhere, target_is_directory=True)
+        for args in (('doctor',), ('doctor', 'web'), ('prune',), ('prune', '--apply')):
+            with self.subTest(args=args):
+                result = self.run_script(*args, SSH_AUDIT_LOG_DIR=str(link) + '/')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('symlink audit directory', result.stderr)
+                self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_parallel_limit_separate_output_status_and_no_stdin(self):
         # Each command holds a directory lock: exceeding two concurrent jobs fails.

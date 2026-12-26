@@ -106,12 +106,16 @@ check_config_file() {
   fi
 }
 # Command-line options outrank any SSH config file, so pin the session shape
-# here: verified host keys, and no agent, X11, port, or local-command
-# forwarding sneaking in from ~/.ssh/config. Using an agent to authenticate
+# here: verified host keys, and no agent, X11, port, local-command forwarding,
+# or connection multiplexing sneaking in from ~/.ssh/config. Multiplexing is
+# pinned off (ControlPath=none): an existing ControlMaster socket established
+# by the user's own ssh would otherwise be reused, so the host key this
+# invocation demands would never be checked. Using an agent to authenticate
 # still works; forwarding it to the remote host does not.
 SSH_OPTIONS+=(-o BatchMode=yes -o StrictHostKeyChecking=yes
   -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes
   -o PermitLocalCommand=no -o Tunnel=no
+  -o ControlMaster=no -o ControlPath=none -o ControlPersist=no
   -o "ConnectTimeout=$CONNECT_TIMEOUT"
   -o "ServerAliveInterval=$KEEPALIVE_INTERVAL" -o "ServerAliveCountMax=$KEEPALIVE_COUNT")
 # Use -o, not scp -T (which disables filename checks).
@@ -203,6 +207,15 @@ LOCAL_LOG_DIR="${SSH_AUDIT_LOG_DIR:-$HOME/.ssh-audit-logs}"
 AUDIT_USER="$(whoami)"
 # Quote each argument for the login shell used by ssh (which joins arguments).
 sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+# Trailing slashes and "/." components resolve through a symlink, so [[ -L ]]
+# would see a plain directory. Drop that syntax before testing the path.
+strip_dir_syntax() {
+  local path=$1
+  while [[ $path == */ || $path == */. ]]; do
+    if [[ $path == */ ]]; then path=${path%/}; else path=${path%/.}; fi
+  done
+  printf '%s' "${path:-/}"
+}
 # Keep ordinary commands readable; escape control characters into one log line.
 log_text() {
   if [[ "$1" == *[[:cntrl:]]* ]]; then printf '%q' "$1"; else printf '%s' "$1"; fi
@@ -265,7 +278,7 @@ audit_write() (
     1) action="[tty] $action" ;;
     2) action="[interactive] $action" ;;
   esac
-  [[ ! -L $directory ]] || { echo 'Error: Refusing symlink audit directory' >&2; return 1; }
+  [[ ! -L $(strip_dir_syntax "$directory") ]] || { echo 'Error: Refusing symlink audit directory' >&2; return 1; }
   mkdir -p -- "$directory" || return
   chmod 700 -- "$directory" || return
   logfile="$directory/$(date +%Y-%m-%d)"
@@ -297,14 +310,14 @@ RUN_ID="$(date -u '+%Y%m%dT%H%M%SZ')-$$-$RANDOM"
 log_local() (
   umask 077
   local host=$1 action=$2 event=${3:-start} status=${4:-null} started=${5:-$SECONDS_STARTED}
-  [[ ! -L $LOCAL_LOG_DIR ]] || { echo 'Error: Refusing symlink audit directory' >&2; return 1; }
+  [[ ! -L $(strip_dir_syntax "$LOCAL_LOG_DIR") ]] || { echo 'Error: Refusing symlink audit directory' >&2; return 1; }
   mkdir -p -- "$LOCAL_LOG_DIR" && chmod 700 -- "$LOCAL_LOG_DIR" || return
   audit_write "$LOCAL_LOG_DIR/$host-${HOST_IP[$host]}" "$action" "$event" "$status" "$started" "$host"
 )
 SECONDS_STARTED=$(date +%s)
 
 # Send the wrapper as a quoted command, leaving SSH stdin for the user's command.
-REMOTE_WRAPPER="$(declare -f log_text redact_with redact_action json_string audit_write)
+REMOTE_WRAPPER="$(declare -f log_text redact_with redact_action json_string strip_dir_syntax audit_write)
 $(cat <<'REMOTE'
 set -euo pipefail
 # A sentinel preserves trailing newlines removed by command substitution.
@@ -454,7 +467,7 @@ if [[ ${1:-} == doctor ]]; then
   [[ $(printf dGVzdA== | base64 -d) == test ]] || { echo 'Error: base64 -d required' >&2; exit 1; }
   [[ $(mv --help) == *--no-target-directory* ]] || { echo 'Error: GNU mv (-T) required' >&2; exit 1; }
   printf 'OK local dependencies and configuration\n'
-  [[ ! -L $LOCAL_LOG_DIR ]] || { echo 'Error: Refusing symlink audit directory' >&2; exit 1; }
+  [[ ! -L $(strip_dir_syntax "$LOCAL_LOG_DIR") ]] || { echo 'Error: Refusing symlink audit directory' >&2; exit 1; }
   mkdir -p -- "$LOCAL_LOG_DIR" && chmod 700 -- "$LOCAL_LOG_DIR" || exit 1
   probe=$(mktemp "$LOCAL_LOG_DIR/.doctor.XXXXXX") || exit 1
   rm -f -- "$probe"
@@ -531,7 +544,7 @@ if [[ "${1:-}" == prune ]]; then
     local dir=$1 cutoff_num=$2 apply=$3
     local file base stamp today size newsize new temporary
     local count=0 skipped=0 failed=0 before=0 after=0
-    [[ ! -L $dir ]] || { printf 'Error: Refusing symlink audit directory: %s\n' "$dir" >&2; return 1; }
+    [[ ! -L $(strip_dir_syntax "$dir") ]] || { printf 'Error: Refusing symlink audit directory: %s\n' "$dir" >&2; return 1; }
     if [[ $apply == 1 ]]; then
       exec 9< "$dir" || return 1
       flock -n 9 || { printf 'Error: Cannot lock %s for pruning\n' "$dir" >&2; return 1; }
@@ -620,7 +633,7 @@ if [[ "${1:-}" == prune ]]; then
   )
   status=0
   if [[ -n $PRUNE_REMOTE ]]; then
-    remote_prune="$(declare -f prune_dir)"$'\n'"prune_dir \"\$HOME/.ssh-audit\" $cutoff_number $PRUNE_APPLY"
+    remote_prune="$(declare -f strip_dir_syntax prune_dir)"$'\n'"prune_dir \"\$HOME/.ssh-audit\" $cutoff_number $PRUNE_APPLY"
     while IFS= read -r host; do
       printf '=== %s (%s) ===\n' "$host" "${HOST_IP[$host]}"
       host_status=0
@@ -637,7 +650,7 @@ if [[ "${1:-}" == prune ]]; then
     done < <(select_hosts "$PRUNE_REMOTE")
     exit "$status"
   fi
-  if [[ -L $LOCAL_LOG_DIR ]]; then
+  if [[ -L $(strip_dir_syntax "$LOCAL_LOG_DIR") ]]; then
     printf 'Error: Refusing symlink audit directory: %s\n' "$LOCAL_LOG_DIR" >&2
     exit 1
   fi
@@ -648,7 +661,7 @@ if [[ "${1:-}" == prune ]]; then
   found=0
   for directory in "$LOCAL_LOG_DIR"/*/; do
     [[ -d $directory ]] || continue
-    if [[ -L ${directory%/} ]]; then
+    if [[ -L $(strip_dir_syntax "$directory") ]]; then
       printf 'skip symlink: %s\n' "$directory"
       continue
     fi
