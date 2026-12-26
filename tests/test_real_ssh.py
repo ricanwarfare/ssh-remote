@@ -48,9 +48,11 @@ class RealSSHTests(unittest.TestCase):
     UserKnownHostsFile {self.root / 'known_hosts'}
     GlobalKnownHostsFile /dev/null
 ''')
+        self.client_config.chmod(0o600)
         # Pin the disposable server's key; never disable host verification.
         (self.root / 'known_hosts').write_text(f'[127.0.0.1]:{self.port} ' + (self.root / 'host.pub').read_text())
         (self.root / 'hosts.conf').write_text(f'local 127.0.0.1 {self.username}\n')
+        (self.root / 'hosts.conf').chmod(0o600)
         self.env = dict(os.environ, SSH_HOSTS_CONF=str(self.root / 'hosts.conf'),
                         SSH_AUDIT_LOG_DIR=str(self.root / 'audit'), SSH_REMOTE_SSH_CONFIG=str(self.client_config))
         self.start_server(sftp=True)

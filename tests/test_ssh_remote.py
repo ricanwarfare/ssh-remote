@@ -29,6 +29,7 @@ class WrapperHarness(unittest.TestCase):
         self.bin.mkdir()
         self.conf = self.root / 'hosts.conf'
         self.conf.write_text('web 127.0.0.1 admin\ndb ::1 admin\n')
+        self.conf.chmod(0o600)
         self.env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}',
                         SSH_HOSTS_CONF=str(self.conf), SSH_AUDIT_USER='tester',
                         SSH_AUDIT_LOG_DIR=str(self.root / 'logs'),
@@ -133,17 +134,22 @@ class SSHRemoteTests(WrapperHarness):
             self.assertNotEqual(result.returncode, 0, args)
             self.assertIn('--tty cannot be combined with', result.stderr, args)
 
-    def test_audit_user_is_literal_and_logs_are_single_line(self):
+    def test_audit_user_env_cannot_spoof_operator_and_logs_are_single_line(self):
         user = "someone'; touch INJECTED; #\nforged\rentry"
         command = "printf '%s' \"quoted ' value\"\n# multiline\rcomment"
-        result = self.run_script('web', command, SSH_AUDIT_USER=user)
+        result = self.run_script('web', command, SSH_AUDIT_USER=user,
+                                 SSH_REMOTE_RUN_ID='forged-run-id')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "quoted ' value")
         self.assertFalse((self.remote / 'INJECTED').exists())
+        operator = subprocess.check_output(['whoami'], text=True).strip()
         for content in (self.logs(), self.logs(remote=True)):
             self.assertEqual(len(content.splitlines()), 2)
             self.assertIn('\\n', content)
             self.assertIn('\\r', content)
+            self.assertIn(f'] {operator}:', content)
+            self.assertNotIn('forged', content)
+            self.assertNotIn('forged-run-id', content)
 
     def test_remote_audit_failure_prevents_execution(self):
         (self.remote / '.ssh-audit').write_text('not a directory')
@@ -287,7 +293,10 @@ class SSHRemoteTests(WrapperHarness):
         for base in (self.root / 'logs', self.remote / '.ssh-audit'):
             records = [json.loads(line) for path in base.rglob('*.jsonl') for line in path.read_text().splitlines()]
             self.assertEqual([r['event'] for r in records], ['start', 'finish'])
-            self.assertEqual(records[0]['operator'], user)
+            # SSH_AUDIT_USER is ignored: the operator is the invoking account.
+            self.assertEqual(records[0]['operator'],
+                             subprocess.check_output(['whoami'], text=True).strip())
+            self.assertNotEqual(records[0]['operator'], user)
             self.assertIsNone(records[0]['exit_status'])
             self.assertIsNone(records[0]['finished_at'])
             self.assertEqual(records[1]['exit_status'], 19)
@@ -298,6 +307,7 @@ class SSHRemoteTests(WrapperHarness):
     def test_groups_deduplicate_sort_and_validate(self):
         groups = self.root / 'groups.conf'
         groups.write_text('production web db web\n')
+        groups.chmod(0o600)
         result = self.run_script('@production', 'echo reached', SSH_HOST_GROUPS_CONF=str(groups))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count('reached'), 2)
@@ -333,6 +343,74 @@ class SSHRemoteTests(WrapperHarness):
         result = self.run_script('doctor', 'web')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('FAILED web', result.stdout)
+
+    def test_hardened_ssh_options_reach_ssh_and_scp(self):
+        hardened = ['StrictHostKeyChecking=yes', 'ForwardAgent=no', 'ForwardX11=no',
+                    'ClearAllForwardings=yes', 'PermitLocalCommand=no', 'Tunnel=no']
+        result = self.run_script('web', 'true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.remote / 'ssh-args').read_text().splitlines()
+        for option in hardened:
+            self.assertIn(option, args)
+        (self.root / 'source').write_text('data')
+        result = self.run_script('scp', 'source', 'web:target')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.remote / 'scp-args').read_text().splitlines()
+        for option in hardened:
+            self.assertIn(option, args)
+
+    def test_writable_or_symlinked_config_is_rejected_before_connection(self):
+        self.conf.chmod(0o666)
+        result = self.run_script('web', 'true')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not group/world-writable', result.stderr)
+        self.conf.chmod(0o600)
+        link = self.root / 'hosts-link.conf'
+        link.symlink_to(self.conf)
+        result = self.run_script('web', 'true', SSH_HOSTS_CONF=str(link))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not a symlink', result.stderr)
+        groups = self.root / 'groups.conf'
+        groups.write_text('production web\n')
+        groups.chmod(0o620)
+        result = self.run_script('groups', SSH_HOST_GROUPS_CONF=str(groups))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not group/world-writable', result.stderr)
+        ssh_config = self.root / 'ssh_config'
+        ssh_config.write_text('Host *\n')
+        ssh_config.chmod(0o602)
+        result = self.run_script('web', 'true', SSH_REMOTE_SSH_CONFIG=str(ssh_config))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not group/world-writable', result.stderr)
+        self.assertFalse((self.root / 'calls').exists())
+
+    def test_audit_logs_redact_common_secret_shapes(self):
+        command = ("echo password=hunter2 --token abc123 "
+                   "'Authorization: Bearer xyz789' https://user:s3cret@example.com/ "
+                   "API_KEY=\"quoted secret\"")
+        result = self.run_script('web', command)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Execution is untouched; only the recorded action is masked.
+        self.assertIn('hunter2', result.stdout)
+        for content in (self.logs(), self.logs(remote=True)):
+            for secret in ('hunter2', 'abc123', 'xyz789', 's3cret', 'quoted secret'):
+                self.assertNotIn(secret, content)
+            self.assertIn('[REDACTED]', content)
+
+    def test_symlink_audit_directories_are_rejected(self):
+        elsewhere = self.root / 'elsewhere'
+        elsewhere.mkdir()
+        link = self.root / 'log-link'
+        link.symlink_to(elsewhere, target_is_directory=True)
+        result = self.run_script('web', 'true', SSH_AUDIT_LOG_DIR=str(link))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('symlink audit directory', result.stderr)
+        self.assertFalse((self.root / 'calls').exists())
+        (self.remote / '.ssh-audit').symlink_to(elsewhere, target_is_directory=True)
+        result = self.run_script('web', 'touch SHOULD_NOT_RUN')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.remote / 'SHOULD_NOT_RUN').exists())
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_parallel_limit_separate_output_status_and_no_stdin(self):
         # Each command holds a directory lock: exceeding two concurrent jobs fails.
