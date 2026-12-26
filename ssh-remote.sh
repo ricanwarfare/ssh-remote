@@ -212,7 +212,7 @@ log_text() {
 # so commands should keep secrets out of argv regardless. Execution is
 # unaffected; only the recorded action is masked.
 redact_with() {
-  local pattern=$1 suffix_group=${2:-0} out= rest=$REDACT_TEXT match
+  local pattern=$1 suffix_group=${2:-0} out='' rest=$REDACT_TEXT match
   while [[ $rest =~ $pattern ]]; do
     match=${BASH_REMATCH[0]}
     out+=${rest%%"$match"*}${BASH_REMATCH[1]}'[REDACTED]'
@@ -229,8 +229,8 @@ redact_action() {
   shopt -s nocasematch
   redact_with '(://[^/@[:space:]]+:)[^/@[:space:]]+(@)' 2
   redact_with "(bearer[[:space:]]+)[A-Za-z0-9._~+/=-]+"
-  redact_with "([A-Za-z0-9_.-]*$keyword[A-Za-z0-9_.-]*[[:space:]]*[:=][[:space:]]*)$value"
-  redact_with "(--[A-Za-z0-9-]*$keyword[A-Za-z0-9-]*[[:space:]]+)$value"
+  redact_with "([A-Za-z0-9_.-]*${keyword}[A-Za-z0-9_.-]*[[:space:]]*[:=][[:space:]]*)$value"
+  redact_with "(--[A-Za-z0-9-]*${keyword}[A-Za-z0-9-]*[[:space:]]+)$value"
   printf '%s' "$REDACT_TEXT"
 }
 # Pure Bash JSON escaping keeps remote logging independent of Python/jq.
