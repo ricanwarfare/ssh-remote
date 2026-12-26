@@ -136,7 +136,9 @@ ForceCommand {self.force}
         # text=True applies universal newlines, so the CRLF is checked separately.
         self.assertIn('has-tty\n', result.stdout, repr(result.stdout))
         self.assertNotIn('stdin-tty', result.stdout, 'tty runs must not expose stdin as a terminal')
+        self.assertNotIn('Connection to', result.stderr, 'terminal modes quiet ssh connection notices')
         logs = ''.join(p.read_text() for p in (self.remote / '.ssh-audit').glob('*.log'))
+        self.assertIn('[tty] ', logs)
         self.assertIn('FAILED (exit 17)', logs)
 
     def test_tty_rewrites_newlines_to_crlf(self):

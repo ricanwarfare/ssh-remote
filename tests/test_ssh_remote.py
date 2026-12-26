@@ -92,6 +92,33 @@ class SSHRemoteTests(WrapperHarness):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'xterm-256color')
 
+    def test_tty_mode_tags_audit_records(self):
+        result = self.run_script('--tty', 'web', 'echo tty-marker')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        local_logs, remote_logs = self.logs(), self.logs(remote=True)
+        self.assertIn('[tty] admin@127.0.0.1: echo tty-marker', local_logs)
+        self.assertIn('[tty] echo tty-marker', remote_logs)
+        self.assertNotIn('[interactive]', local_logs + remote_logs)
+        result = self.run_script('web', 'echo plain-marker')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        local_logs, remote_logs = self.logs(), self.logs(remote=True)
+        self.assertIn('admin@127.0.0.1: echo plain-marker', local_logs)
+        self.assertIn('echo plain-marker', remote_logs)
+        self.assertNotIn('[tty] admin@127.0.0.1: echo plain-marker', local_logs)
+        self.assertNotIn('[tty] echo plain-marker', remote_logs)
+
+    def test_terminal_modes_quiet_ssh_notices(self):
+        result = self.run_script('--tty', 'web', 'true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.remote / 'ssh-args').read_text().splitlines()
+        self.assertIn('LogLevel=ERROR', args)
+        self.assertIn('EscapeChar=none', args)
+        result = self.run_script('web', 'true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.remote / 'ssh-args').read_text().splitlines()
+        self.assertNotIn('LogLevel=ERROR', args)
+        self.assertIn('RequestTTY=no', args)
+
     def test_without_tty_no_pseudo_terminal_is_requested(self):
         result = self.run_script('web', 'printf "%s|%s" "$PAGER" "$TERM"', PAGER='sentinel-pager')
         self.assertEqual(result.returncode, 0, result.stderr)

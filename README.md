@@ -95,6 +95,14 @@ disables SSH escapes and keeps noninteractive SSH authentication
 an automation transcript. Both logs mark the launch `[interactive]`; neither
 records keystrokes or subsequent commands inside an interactive shell.
 
+Ctrl-C is not handled locally: it is forwarded through the terminal to the
+remote command, and SSH reports 255 when that command ends by signal instead of
+exiting. The local audit then records `FAILED (exit 255)`, the remote finish
+record may be missing, and a remote process that ignores the interrupt or
+outlives the session can keep running. Local terminal settings are still
+restored. Exit 130 appears only when the wrapper itself receives SIGINT, as
+with `--tty` started from a terminal.
+
 `--timeout SEC` (1–999999) limits each local SSH command connection, including
 setup. Defaults: 1800 seconds for interactive, 300 for `--tty`, otherwise no
 deadline. Expiration normally returns 124; after five more seconds a forced
@@ -114,7 +122,7 @@ a single host:
 ./ssh-remote.sh --tty web01 "top -bn1 | head -15"
 ```
 
-It forces `ssh -tt`, so it works from a caller whose own stdin is a pipe. Four
+It forces `ssh -tt`, so it works from a caller whose own stdin is a pipe. Five
 consequences are deliberate, and each exists to stop a hang:
 
 - **stdin is `/dev/null`.** Ordinary reads get EOF. A program opening
@@ -125,6 +133,9 @@ consequences are deliberate, and each exists to stop a hang:
   for the same reason: a pager on an allocated terminal waits for input.
 - **stderr merges into stdout,** as it does on any terminal.
 - **Newlines come back as CRLF.** Strip `\r` before parsing.
+- **ssh's own notices are quieted.** Terminal modes pass `LogLevel=ERROR`, which
+  suppresses ssh's `Connection to <host> closed.` line on stderr while connection
+  and authentication errors are still reported.
 
 `TERM` follows the local value unless it is unset or `dumb`, in which case it
 becomes `xterm-256color`; override with `SSH_TTY_TERM`. The window size is the
@@ -228,6 +239,10 @@ Remote logs: `~/.ssh-audit/YYYY-MM-DD.log`
 [2026-10-07T18:30:01Z] operator: admin@10.0.1.10: uptime [run=20261007T183001Z-1234-5678 event=start exit=null duration=0s]
 [2026-10-07T18:30:02Z] operator: admin@10.0.1.10: uptime [run=20261007T183001Z-1234-5678 event=finish exit=0 duration=1s]
 ```
+
+Terminal-mode runs prefix the action in both logs and both formats: `[tty] `
+for `--tty` and `[interactive] ` for `--interactive`. Neither mode records
+keystrokes or commands typed inside a remote shell.
 
 Set `SSH_AUDIT_LOG_DIR` to override the local root and `SSH_AUDIT_USER` to override
 the operator label (default: `whoami`). Audit directories are created with 0700

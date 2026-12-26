@@ -23,8 +23,10 @@ block) — [ -t 1 ] and [ -t 2 ] are true, [ -t 0 ] is false; pass data as files
 base64 instead of on stdin. Pagers are set to cat because a pager on an
 allocated terminal blocks on keystrokes that never arrive. TERM follows the
 local value unless it is dumb/unset, then xterm-256color; override with
-SSH_TTY_TERM.
+SSH_TTY_TERM. Both logs tag these commands with [tty].
 --interactive forwards a local terminal to one explicit command on one host.
+Ctrl-C goes to the remote terminal: an interrupted command returns 255 locally
+and may leave no remote finish record. Logs tag it with [interactive].
 --timeout SEC bounds each local command connection (1-999999 seconds; default
 300 for --tty, 1800 for --interactive, otherwise unlimited). Not for subcommands.
 Connection settings: SSH_CONNECT_TIMEOUT (10), SSH_KEEPALIVE_INTERVAL (15),
@@ -90,7 +92,9 @@ fi
 SSH_OPTIONS+=(-o BatchMode=yes -o "ConnectTimeout=$CONNECT_TIMEOUT"
   -o "ServerAliveInterval=$KEEPALIVE_INTERVAL" -o "ServerAliveCountMax=$KEEPALIVE_COUNT")
 # Use -o, not scp -T (which disables filename checks).
-if (( TTY_MODE )); then SSH_OPTIONS+=(-o EscapeChar=none); else SSH_OPTIONS+=(-o RequestTTY=no); fi
+# Terminal modes quiet ssh's own stderr chatter (such as "Connection to host
+# closed.") without hiding connection or authentication errors.
+if (( TTY_MODE )); then SSH_OPTIONS+=(-o EscapeChar=none -o LogLevel=ERROR); else SSH_OPTIONS+=(-o RequestTTY=no); fi
 if [[ -n ${SSH_REMOTE_SSH_CONFIG:-} ]]; then SSH_OPTIONS+=(-F "$SSH_REMOTE_SSH_CONFIG"); fi
 # ssh forwards the local TERM for the allocated terminal; an inherited dumb
 # value makes curses tools refuse to start, so replace it unless asked not to.
@@ -198,7 +202,10 @@ audit_write() (
   umask 077
   local directory=$1 action=$2 event=$3 status=$4 started=$5 host=$6
   local logfile timestamp finished duration record
-  if [[ ${TTY_MODE:-0} == 2 ]]; then action="[interactive] $action"; fi
+  case ${TTY_MODE:-0} in
+    1) action="[tty] $action" ;;
+    2) action="[interactive] $action" ;;
+  esac
   mkdir -p -- "$directory" || return
   chmod 700 -- "$directory" || return
   logfile="$directory/$(date +%Y-%m-%d)"
